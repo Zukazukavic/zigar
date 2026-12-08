@@ -33,16 +33,23 @@ jobs:
       - name: Texture tests, original and Zig
         shell: pwsh
         run: |
-          cargo test --locked -p larp-core
-          if ($LASTEXITCODE -ne 0) { throw 'Zig pad tests failed' }
-          cargo test --locked -p larp-formats --test texture_copy_parity
-          if ($LASTEXITCODE -ne 0) { throw 'Rust texture tests failed' }
-          cargo test --locked -p larp-formats --features zig-texture
-          if ($LASTEXITCODE -ne 0) { throw 'Zig texture tests failed' }
-          cargo test --locked -p larp --features zig-texture zig_main_
-          if ($LASTEXITCODE -ne 0) { throw 'Zig main tests failed' }
-          cargo test --locked -p larp --features zig-texture zig_frontend_
-          if ($LASTEXITCODE -ne 0) { throw 'Zig frontend parity tests failed' }
+          function Test-Cargo([string[]] $arguments) {
+            $ErrorActionPreference = 'Continue'
+            $output = (& cargo @arguments 2>&1 | Out-String)
+            $status = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            Write-Host $output
+            if ($status -ne 0) {
+              $detail = $output.Substring([Math]::Max(0, $output.Length - 12000)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error::cargo $($arguments -join ' ') failed: $detail"
+              throw 'Cargo test failed'
+            }
+          }
+          Test-Cargo @('test', '--locked', '-p', 'larp-core')
+          Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--test', 'texture_copy_parity')
+          Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--features', 'zig-texture')
+          Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_main_')
+          Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_frontend_')
       - name: BCPack decoder microbenchmark
         shell: pwsh
         run: |
