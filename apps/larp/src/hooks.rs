@@ -393,11 +393,37 @@ fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
 
 /// The budget for a `w` x `h` output, or `None` at 4K (the stock).
 fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+    #[cfg(feature = "zig-texture")]
+    {
+        // SAFETY: pure integer calculation; no pointers cross the ABI.
+        let result = unsafe { larp_zig_backbuffer_budget(w, h) };
+        return (result != 0).then_some(result);
+    }
+    #[cfg(not(feature = "zig-texture"))]
+    backbuffer_budget_for_rust(w, h)
+}
+
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn backbuffer_budget_for_rust(w: u32, h: u32) -> Option<u32> {
     if (w, h) == (3840, 2160) || w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
     u32::try_from((2 * surface(3840, 2160) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
+#[cfg(feature = "zig-texture")]
+unsafe extern "C" {
+    fn larp_zig_backbuffer_budget(w: u32, h: u32) -> u32;
+}
+
+#[cfg(all(test, feature = "zig-texture"))]
+#[test]
+fn zig_frontend_backbuffer_parity() {
+    let sizes = [0, 1, 127, 128, 129, 1080, 1440, 2160, 3840, 7680, 65535, 1 << 24];
+    for w in sizes { for h in sizes {
+        assert_eq!(backbuffer_budget_for(w, h), backbuffer_budget_for_rust(w, h), "{w} x {h}");
+    }}
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.

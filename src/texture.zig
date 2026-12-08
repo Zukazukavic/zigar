@@ -15,6 +15,7 @@
 const std = @import("std");
 comptime {
     _ = @import("texture_layout.zig");
+    _ = @import("xma.zig");
     _ = @import("bcpack.zig");
     _ = @import("bcpack_lanes.zig");
     _ = @import("bcpack_bc6.zig");
@@ -22,6 +23,7 @@ comptime {
 }
 test {
     _ = @import("texture_layout.zig");
+    _ = @import("xma.zig");
     _ = @import("bcpack.zig");
     _ = @import("bcpack_lanes.zig");
     _ = @import("bcpack_bc6.zig");

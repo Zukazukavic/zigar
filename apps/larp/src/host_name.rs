@@ -33,6 +33,18 @@ pub fn configured() -> Option<String> {
 /// A file name only: no folder, drive or stream part, at most 200 UTF-16
 /// units, and not `.`/`..`.
 pub fn valid(name: &str) -> bool {
+    #[cfg(feature = "zig-texture")]
+    {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        // SAFETY: Zig reads only the supplied UTF-16 slice.
+        return unsafe { larp_zig_valid_host_name(units.as_ptr(), units.len()) };
+    }
+    #[cfg(not(feature = "zig-texture"))]
+    valid_rust(name)
+}
+
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn valid_rust(name: &str) -> bool {
     !name.is_empty()
         && name.encode_utf16().count() <= 200
         && name != "."
@@ -47,13 +59,25 @@ pub fn valid(name: &str) -> bool {
 
 /// The folder part of `full` (up to and with its last separator) followed by `name`.
 pub fn with_file_name(full: &[u16], name: &str) -> Vec<u16> {
-    let cut = full
-        .iter()
-        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
-        .map_or(0, |i| i + 1);
+    #[cfg(feature = "zig-texture")]
+    // SAFETY: Zig reads only the supplied UTF-16 slice.
+    let cut = unsafe { larp_zig_host_folder_len(full.as_ptr(), full.len()) };
+    #[cfg(not(feature = "zig-texture"))]
+    let cut = folder_len_rust(full);
     let mut out = full[..cut].to_vec();
     out.extend(name.encode_utf16());
     out
+}
+
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn folder_len_rust(full: &[u16]) -> usize {
+    full.iter().rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/')).map_or(0, |i| i + 1)
+}
+
+#[cfg(feature = "zig-texture")]
+unsafe extern "C" {
+    fn larp_zig_valid_host_name(name: *const u16, len: usize) -> bool;
+    fn larp_zig_host_folder_len(path: *const u16, len: usize) -> usize;
 }
 
 #[cfg(windows)]
@@ -274,6 +298,18 @@ mod tests {
         assert!(!valid("C:b.exe"));
         assert!(!valid("b.exe:stream"));
         assert!(!valid(&"x".repeat(201)));
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_frontend_host_name_parity() {
+        let mut names = vec!["".to_string(), ".".into(), "..".into(), "😃".repeat(100), "😃".repeat(101)];
+        for c in '\0'..='\u{ff}' { names.push(format!("a{c}b")); }
+        for name in names { assert_eq!(valid(&name), valid_rust(&name), "{name:?}"); }
+        for path in ["", "bare", "a/b", "a\\b/", "😃/x", "x\\y"] {
+            let full: Vec<u16> = path.encode_utf16().collect();
+            assert_eq!(unsafe { larp_zig_host_folder_len(full.as_ptr(), full.len()) }, folder_len_rust(&full));
+        }
     }
 
     #[test]

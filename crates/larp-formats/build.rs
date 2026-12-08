@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../src/texture.zig");
     println!("cargo:rerun-if-changed=../../src/texture_layout.zig");
     println!("cargo:rerun-if-changed=../../src/bcpack.zig");
+    println!("cargo:rerun-if-changed=../../src/xma.zig");
     println!("cargo:rerun-if-changed=../../src/bcpack_lanes.zig");
     println!("cargo:rerun-if-changed=../../src/bcpack_bc6.zig");
     println!("cargo:rerun-if-changed=../../src/bcpack_bc7.zig");
