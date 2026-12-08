@@ -13,6 +13,12 @@
 //! all copies or substantial portions of the Software. THE SOFTWARE IS
 //! PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
 const std = @import("std");
+comptime {
+    _ = @import("texture_layout.zig");
+}
+test {
+    _ = @import("texture_layout.zig");
+}
 
 pub const Direction = enum { detile, tile };
 pub const Run = extern struct { tiled: usize, linear: usize, len: usize };
