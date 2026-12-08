@@ -965,15 +965,21 @@ fn zig_bytes_from(layout: &Layout, first: u32) -> Option<u64> {
 fn zig_plan_runs(layout: &Layout, mip: &Mip) -> Option<Vec<CopyRun>> {
     let width = mip.width as usize;
     if width == 0 { return None; }
-    let mut runs = vec![CopyRun { tiled: 0, linear: 0, len: 0 }; width];
+    // Zig initializes exactly the returned number of entries. Reserving
+    // uninitialized capacity avoids zeroing up to width records when most
+    // layouts use far fewer, especially at large texture widths.
+    let mut runs: Vec<CopyRun> = Vec::with_capacity(width);
     let pattern = &layout.pattern[0];
-    // Zig writes at most width initialized C-layout entries to the buffer.
+    // SAFETY: allocation has room for width C-layout entries; Zig does not
+    // read the output, retains no pointers, and writes each returned entry.
     let count = unsafe { larp_zig_texture_plan_runs(width, layout.desc.element_bytes as usize,
         layout.block[0] as usize, usize::try_from(layout.alignment).ok()?,
         mip.tail.map_or(0, |tail| tail.x) as usize,
-        pattern.as_ptr(), pattern.len(), runs.as_mut_ptr(), runs.len()) };
-    if count == 0 || count > runs.len() { return None; }
-    runs.truncate(count);
+        pattern.as_ptr(), pattern.len(), runs.as_mut_ptr(), width) };
+    if count == 0 || count > width { return None; }
+    // SAFETY: a successful Zig return guarantees entries 0..count were
+    // initialized; count was checked against the allocated capacity.
+    unsafe { runs.set_len(count); }
     Some(runs)
 }
 
@@ -1406,6 +1412,47 @@ mod zig_texture_metadata_tests {
             black_box(result);
             println!("{name}: {:.2} ns/call", start.elapsed().as_nanos() as f64 / count as f64);
         }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn zig_run_plan_allocation_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let desc = Desc { dimension: Dimension::Tex2d, width: 16384, height: 64, depth: 1,
+            mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D };
+        let layout = Layout::new(&desc).unwrap();
+        let mip = &layout.mips[0];
+        let width = mip.width as usize;
+        let iterations = 10_000;
+        for old in [true, false] {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                let layout = black_box(&layout);
+                let mip = black_box(mip);
+                let runs = if old {
+                    let mut runs = vec![CopyRun { tiled: 0, linear: 0, len: 0 }; width];
+                    let pattern = &layout.pattern[0];
+                    let count = unsafe { larp_zig_texture_plan_runs(width, layout.desc.element_bytes as usize,
+                        layout.block[0] as usize, layout.alignment as usize,
+                        mip.tail.map_or(0, |tail| tail.x) as usize,
+                        pattern.as_ptr(), pattern.len(), runs.as_mut_ptr(), runs.len()) };
+                    runs.truncate(count);
+                    runs
+                } else { zig_plan_runs(layout, mip).unwrap() };
+                black_box(runs);
+            }
+            println!("{}: {:.1} ns/call", if old { "zeroed" } else { "uninitialized" },
+                start.elapsed().as_nanos() as f64 / iterations as f64);
+        }
+    }
+
+    #[test]
+    fn run_plan_rejects_invalid_pattern_without_reading_output() {
+        let desc = Desc { dimension: Dimension::Tex2d, width: 65, height: 33, depth: 1,
+            mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D };
+        let mut layout = Layout::new(&desc).unwrap();
+        layout.pattern[0].clear();
+        assert_eq!(zig_plan_runs(&layout, &layout.mips[0]), None);
     }
 
     #[test]
