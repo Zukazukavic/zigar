@@ -1653,8 +1653,8 @@ mod tests {
             fn larp_pso_node_size() -> usize;
             fn larp_pso_node_align() -> usize;
             fn larp_pso_node_init(node: *mut c_void);
-            fn larp_pso_pool_submit_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, gen: *mut u64) -> u8;
-            fn larp_pso_pool_bump_node(pool: *mut c_void, node: *mut c_void, gen: u64) -> u8;
+            fn larp_pso_pool_submit_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, generation: *mut u64) -> u8;
+            fn larp_pso_pool_bump_node(pool: *mut c_void, node: *mut c_void, generation: u64) -> u8;
             fn larp_pso_pool_submit(pool: *mut c_void, token: usize, epoch: usize, priority: u8) -> u8;
             fn larp_pso_pool_destroy(pool: *mut c_void);
         }
