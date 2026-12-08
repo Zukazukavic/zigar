@@ -2,15 +2,8 @@ name: Experimental Windows package
 
 on:
   workflow_dispatch:
+  # Build every pushed commit, including changes to scripts, launcher and docs.
   push:
-    branches: [arena/ec115122-zigar]
-    paths:
-      - '.github/workflows/windows-experimental.yml'
-      - 'src/**'
-      - 'crates/**'
-      - 'apps/**'
-      - 'Cargo.*'
-      - 'rust-toolchain.toml'
 
 permissions:
   contents: read
@@ -50,6 +43,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Zig main tests failed' }
           cargo test --locked -p larp --features zig-texture zig_frontend_
           if ($LASTEXITCODE -ne 0) { throw 'Zig frontend parity tests failed' }
+      - name: BCPack decoder microbenchmark
+        shell: pwsh
+        run: |
+          cargo test --release --locked -p larp-formats --features zig-texture bcpack_avx2_speedup -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'BCPack benchmark failed' }
+      - name: PSO queue contract tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu pipeline::make::tests
+          if ($LASTEXITCODE -ne 0) { throw 'PSO queue contract tests failed' }
       - name: Build Rust CLI baseline
         shell: pwsh
         run: |
@@ -97,6 +100,16 @@ jobs:
           # comparison, so clear it only after all cases have matched.
           $global:LASTEXITCODE = 0
 
+      - name: Upload executable and built runtime libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: zigar-windows-x64-binaries
+          path: |
+            target/release/larp.exe
+            target/release/*.dll
+            target/release/*.pdb
+          if-no-files-found: error
+          retention-days: 7
       - name: Assemble package using the upstream release
         shell: pwsh
         env:

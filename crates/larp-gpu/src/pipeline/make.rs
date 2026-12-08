@@ -1538,6 +1538,40 @@ fn preload_done(made: u64) {
 mod tests {
     use super::*;
 
+    // These use an isolated queue: no host device or worker threads are
+    // required, so they also run on the hosted Windows builder.
+    #[test]
+    fn queue_prioritizes_requests_and_discards_promoted_entries() {
+        let mut queue = Queue::new();
+        let queued = Arc::new(Pending::new(Vec::new(), None));
+        let promoted = Arc::new(Pending::new(Vec::new(), None));
+        let requested = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&queued, QUEUED), Some(true));
+        assert_eq!(queue.push(&promoted, QUEUED), Some(true));
+        assert_eq!(queue.push(&promoted, QUEUED), None);
+        assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
+        assert_eq!(queue.push(&requested, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &queued));
+        assert!(queue.pop().is_none());
+        assert_eq!(queue.push(&promoted, REQUESTED), None);
+    }
+
+    #[test]
+    fn queue_discards_entries_claimed_before_worker_pop() {
+        let mut queue = Queue::new();
+        let stale = Arc::new(Pending::new(Vec::new(), None));
+        let live = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&stale, QUEUED), Some(true));
+        assert_eq!(queue.push(&stale, REQUESTED), Some(false));
+        assert_eq!(queue.push(&live, QUEUED), Some(true));
+        // Equivalent to a title-thread claim while holding the queue lock.
+        stale.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &live));
+        assert!(queue.pop().is_none());
+    }
+
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
