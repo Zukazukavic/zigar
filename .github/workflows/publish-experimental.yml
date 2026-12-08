@@ -1,0 +1,34 @@
+name: Publish verified experimental package
+
+on:
+  push:
+    branches: [arena/ec115122-zigar]
+    paths: ['.github/workflows/publish-experimental.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and publish the successful Windows build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          run_id=47993093605
+          expected_sha=f5c0c638be29b537f6ad094d8bbfe2e343068cfb
+          tag=zigar-v1.2.4-experimental.1
+          test "$(gh run view "$run_id" --json conclusion --jq .conclusion)" = success
+          test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$expected_sha"
+          test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
+          test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$expected_sha"
+          gh run download "$run_id" --name zigar-experimental-windows-x64 --dir artifact
+          test -s artifact/zigar-experimental-windows-x64.zip
+          sha256sum artifact/zigar-experimental-windows-x64.zip
+          gh release upload "$tag" artifact/zigar-experimental-windows-x64.zip
+          gh release edit "$tag" --draft=false
