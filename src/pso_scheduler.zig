@@ -1036,20 +1036,23 @@ pub fn HazardStack(comptime consumers: usize) type {
             phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
             // A mark records a request on this publication only. It does not
             // move the node or by itself guarantee front-of-queue priority.
-            node_state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+            node_state: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
             entry: Entry = .{ .token = 0, .epoch = 0 },
         };
-        const linked: u32 = 1;
-        const bumped: u32 = 2;
-        const claimed: u32 = 4;
+        const linked: u64 = 1;
+        const bumped: u64 = 2;
+        const claimed: u64 = 4;
+        const generation_shift = 32;
         pub const Mark = enum { marked, already_marked, unavailable };
 
-        /// The caller must keep the containing allocation alive for this call.
+        /// The caller keeps the allocation alive, passes the publication's
+        /// generation, and must never reuse a generation for this node. The
+        /// primitive cannot enforce that rule for arbitrary caller epochs.
         /// CAS, rather than load-then-fetchOr, linearizes against claim.
-        pub fn markBumped(node: *Node) Mark {
+        pub fn markBumped(node: *Node, generation: u32) Mark {
             var state = node.node_state.load(.seq_cst);
             while (true) {
-                if (state & linked == 0 or state & claimed != 0) return .unavailable;
+                if (state >> generation_shift != generation or state & linked == 0 or state & claimed != 0) return .unavailable;
                 if (state & bumped != 0) return .already_marked;
                 if (node.node_state.cmpxchgStrong(state, state | bumped, .seq_cst, .seq_cst)) |seen| {
                     state = seen;
@@ -1066,7 +1069,13 @@ pub fn HazardStack(comptime consumers: usize) type {
             if (entry.token == 0) return false;
             if (node.phase.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) != null) return false;
             node.entry = entry;
-            node.node_state.store(linked, .seq_cst);
+            // Out-of-range epochs can still be used by the generic stack,
+            // but cannot be marked through the 32-bit generation API.
+            const marked_state: u64 = if (entry.epoch <= std.math.maxInt(u32))
+                (@as(u64, @intCast(entry.epoch)) << generation_shift) | linked
+            else
+                0;
+            node.node_state.store(marked_state, .seq_cst);
             node.phase.store(2, .seq_cst);
             var head = self.head.load(.seq_cst);
             while (true) {
@@ -1396,16 +1405,16 @@ test "in-place bump is serialized against claim and cannot mark retired nodes" {
     const Stack = HazardStack(1);
     var stack: Stack = .{};
     var node: Stack.Node = .{};
-    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node));
+    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, 1));
     try std.testing.expect(stack.push(&node, .{ .token = 7, .epoch = 1 }));
-    try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node));
-    try std.testing.expectEqual(Stack.Mark.already_marked, Stack.markBumped(&node));
+    try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node, 1));
+    try std.testing.expectEqual(Stack.Mark.already_marked, Stack.markBumped(&node, 1));
     try std.testing.expect(stack.pop(0).? == &node);
-    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node));
+    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, 1));
     try std.testing.expect(stack.recycle(&node));
-    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node));
+    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, 1));
     try std.testing.expect(stack.push(&node, .{ .token = 7, .epoch = 2 }));
-    try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node));
+    try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node, 2));
     try std.testing.expect(stack.pop(0).? == &node);
     try std.testing.expect(stack.recycle(&node));
 }
@@ -1419,7 +1428,7 @@ test "racing bump and claim preserve the winning mark" {
         result: Stack.Mark = .unavailable,
         fn marker(self: *@This()) void {
             while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
-            self.result = Stack.markBumped(&self.node);
+            self.result = Stack.markBumped(&self.node, 1);
         }
     };
     for (0..256) |_| {
@@ -1438,5 +1447,25 @@ test "racing bump and claim preserve the winning mark" {
             try std.testing.expect(state & 2 == 0);
         }
         try std.testing.expect(race.stack.recycle(&race.node));
+    }
+}
+
+test "stale bump generation cannot mark a reused node" {
+    const Stack = HazardStack(1);
+    var stack: Stack = .{};
+    var node: Stack.Node = .{};
+    try std.testing.expect(stack.push(&node, .{ .token = 1, .epoch = 40 }));
+    try std.testing.expect(stack.pop(0).? == &node);
+    try std.testing.expect(stack.recycle(&node));
+    try std.testing.expect(stack.push(&node, .{ .token = 1, .epoch = 41 }));
+    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, 40));
+    try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node, 41));
+    try std.testing.expect(stack.pop(0).? == &node);
+    try std.testing.expect(stack.recycle(&node));
+    if (@sizeOf(usize) > 4) {
+        try std.testing.expect(stack.push(&node, .{ .token = 1, .epoch = @as(usize, std.math.maxInt(u32)) + 1 }));
+        try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, 0));
+        try std.testing.expect(stack.pop(0).? == &node);
+        try std.testing.expect(stack.recycle(&node));
     }
 }
