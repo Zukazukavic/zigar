@@ -46,14 +46,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust texture tests failed' }
           cargo test --locked -p larp-formats --features zig-texture
           if ($LASTEXITCODE -ne 0) { throw 'Zig texture tests failed' }
+          cargo test --locked -p larp --features zig-texture zig_main_
+          if ($LASTEXITCODE -ne 0) { throw 'Zig main tests failed' }
           cargo test --locked -p larp --features zig-texture zig_frontend_
           if ($LASTEXITCODE -ne 0) { throw 'Zig frontend parity tests failed' }
+      - name: Build Rust CLI baseline
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p larp
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline application build failed' }
+          Copy-Item target\release\larp.exe (Join-Path $env:RUNNER_TEMP 'larp-baseline.exe')
       - name: Build experimental executable
         shell: pwsh
         run: |
           cargo build --release --locked -p larp --features zig-texture
           if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
           if (-not (Test-Path target\release\larp.exe)) { throw 'Missing built executable' }
+      - name: Compare command-line behavior
+        shell: pwsh
+        run: |
+          $base = Join-Path $env:RUNNER_TEMP 'larp-baseline.exe'
+          $zig = Join-Path $env:GITHUB_WORKSPACE 'target\release\larp.exe'
+          $cases = @(@('--help'), @('--version'), @('run', '--help'), @('translate', '--help'), @('precompile', '--help'))
+          foreach ($argsForCase in $cases) {
+            $expected = & $base @argsForCase 2>&1 | Out-String
+            $expectedStatus = $LASTEXITCODE
+            $actual = & $zig @argsForCase 2>&1 | Out-String
+            if ($LASTEXITCODE -ne $expectedStatus -or $actual -cne $expected) { throw "CLI mismatch: $argsForCase" }
+          }
+
       - name: Assemble package using the upstream release
         shell: pwsh
         env:

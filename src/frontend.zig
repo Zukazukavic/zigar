@@ -1,5 +1,11 @@
 //! Portable portions of the larp front end, adapted from host_name.rs and hooks.rs.
 const std = @import("std");
+comptime {
+    _ = @import("main.zig");
+}
+test {
+    _ = @import("main.zig");
+}
 
 /// Check the same Windows filename restrictions as host_name::valid.
 /// Rust passes UTF-16 units (including both units of a non-BMP scalar).
