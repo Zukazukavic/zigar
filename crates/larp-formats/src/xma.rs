@@ -583,6 +583,20 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
             &built
         }
     };
+    #[cfg(feature = "zig-texture")]
+    if matches!(n, 128 | 256 | 512) && out.len() >= n {
+        let tables = ZigRotations {
+            pre_re: rotations.pre_re.as_ptr(), pre_im: rotations.pre_im.as_ptr(),
+            post_re: rotations.post_re.as_ptr(), post_im: rotations.post_im.as_ptr(),
+            reversed: rotations.reversed.as_ptr(), twiddle_re: rotations.twiddle_re.as_ptr(),
+            twiddle_im: rotations.twiddle_im.as_ptr(),
+        };
+        // All arrays belong to the cached rotations of this size and remain
+        // alive for the call. Input and output are separate Rust borrows.
+        if unsafe { larp_zig_xma_imdct(input.as_ptr(), out.as_mut_ptr(), n, scale, &tables) } {
+            return;
+        }
+    }
     let mut stack = [0f64; FRAME_SAMPLES];
     let mut heap = Vec::new();
     let (re, im) = if m <= stack.len() / 2 {
@@ -612,6 +626,19 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         out[n - 1 - 2 * k] = (wr as f32) * scale;
         out[2 * k] = -(wi as f32) * scale;
     }
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigRotations {
+    pre_re: *const f64, pre_im: *const f64,
+    post_re: *const f64, post_im: *const f64,
+    reversed: *const u16, twiddle_re: *const f64, twiddle_im: *const f64,
+}
+
+#[cfg(feature = "zig-texture")]
+unsafe extern "C" {
+    fn larp_zig_xma_imdct(input: *const f32, output: *mut f32, n: usize, scale: f32, tables: *const ZigRotations) -> bool;
 }
 
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
