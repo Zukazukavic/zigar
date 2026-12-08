@@ -20,9 +20,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          run_id=47996247252
-          expected_sha=fff6250339bb0cd179558692b685184e57e86da6
-          tag=zigar-v1.2.4-experimental.3
+          run_id=47997791878
+          expected_sha=77628822c41c4ce53a885bb4105048ac9895b811
+          tag=zigar-v1.2.4-experimental.4
           test "$(gh run view "$run_id" --json conclusion --jq .conclusion)" = success
           test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$expected_sha"
           test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
