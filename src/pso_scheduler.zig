@@ -1042,14 +1042,16 @@ pub fn HazardStack(comptime consumers: usize) type {
         const linked: u64 = 1;
         const bumped: u64 = 2;
         const claimed: u64 = 4;
-        const generation_shift = 32;
+        const generation_shift = 16;
+        const max_generation = std.math.maxInt(u48);
         pub const Mark = enum { marked, already_marked, unavailable };
 
         /// The caller keeps the allocation alive, passes the publication's
         /// generation, and must never reuse a generation for this node. The
         /// primitive cannot enforce that rule for arbitrary caller epochs.
         /// CAS, rather than load-then-fetchOr, linearizes against claim.
-        pub fn markBumped(node: *Node, generation: u32) Mark {
+        pub fn markBumped(node: *Node, generation: u64) Mark {
+            if (generation > max_generation) return .unavailable;
             var state = node.node_state.load(.seq_cst);
             while (true) {
                 if (state >> generation_shift != generation or state & linked == 0 or state & claimed != 0) return .unavailable;
@@ -1070,8 +1072,9 @@ pub fn HazardStack(comptime consumers: usize) type {
             if (node.phase.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) != null) return false;
             node.entry = entry;
             // Out-of-range epochs can still be used by the generic stack,
-            // but cannot be marked through the 32-bit generation API.
-            const marked_state: u64 = if (entry.epoch <= std.math.maxInt(u32))
+            // but cannot be marked through the 48-bit generation API. The
+            // caller must not wrap or reuse generations for a node.
+            const marked_state: u64 = if (entry.epoch <= max_generation)
                 (@as(u64, @intCast(entry.epoch)) << generation_shift) | linked
             else
                 0;
@@ -1463,8 +1466,14 @@ test "stale bump generation cannot mark a reused node" {
     try std.testing.expect(stack.pop(0).? == &node);
     try std.testing.expect(stack.recycle(&node));
     if (@sizeOf(usize) > 4) {
-        try std.testing.expect(stack.push(&node, .{ .token = 1, .epoch = @as(usize, std.math.maxInt(u32)) + 1 }));
+        try std.testing.expect(stack.push(&node, .{ .token = 1, .epoch = @as(usize, std.math.maxInt(u48)) + 1 }));
         try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, 0));
+        try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, @as(u64, std.math.maxInt(u48)) + 1));
+        try std.testing.expect(stack.pop(0).? == &node);
+        try std.testing.expect(stack.recycle(&node));
+        try std.testing.expect(stack.push(&node, .{ .token = 1, .epoch = std.math.maxInt(u48) }));
+        try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node, 0));
+        try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node, std.math.maxInt(u48)));
         try std.testing.expect(stack.pop(0).? == &node);
         try std.testing.expect(stack.recycle(&node));
     }
