@@ -15,6 +15,7 @@ const std = @import("std");
 pub const Entry = struct {
     token: usize,
     epoch: usize,
+    managed: bool = false,
 };
 
 pub fn Ring(comptime capacity: usize) type {
@@ -221,7 +222,9 @@ pub const TaskState = struct {
     const shift = 3;
     const max_epoch = std.math.maxInt(usize) >> shift;
     state: Atomic = Atomic.init(0),
+    event: std.atomic.Value(u32) = .init(0),
 
+    pub const WaitResult = enum { ready, failed, discarded_or_stale, timed_out };
     pub const RequestKind = enum { enqueue, promoted, compiling, already_requested, ready, failed, exhausted };
     pub const Request = struct { kind: RequestKind, epoch: usize };
     pub const Completion = enum { discard, retain, stale };
@@ -254,7 +257,34 @@ pub const TaskState = struct {
     /// Roll back a warm queue reservation after saturation. If a requester
     /// already promoted it, this must not undo that request.
     pub fn cancelWarmQueued(self: *TaskState, epoch: usize) bool {
-        return @cmpxchgStrong(usize, &self.state.raw, pack(epoch, .warm_queued), pack(epoch, .idle), .acq_rel, .acquire) == null;
+        const cancelled = @cmpxchgStrong(usize, &self.state.raw, pack(epoch, .warm_queued), pack(epoch, .idle), .acq_rel, .acquire) == null;
+        if (cancelled) self.notify();
+        return cancelled;
+    }
+
+    fn notify(self: *TaskState) void {
+        _ = self.event.fetchAdd(1, .seq_cst);
+        std.Thread.Futex.wake(&self.event, std.math.maxInt(u32));
+    }
+
+    /// The object remains alive during the wait. The actual PSO must be
+    /// published before finish() marks the state terminal.
+    pub fn waitTerminal(self: *TaskState, epoch: usize, timeout_ns: u64) WaitResult {
+        var timer = std.time.Timer.start() catch return .timed_out;
+        while (true) {
+            const observed = self.event.load(.seq_cst);
+            const state = self.state.load(.acquire);
+            if (epochOf(state) != epoch) return .discarded_or_stale;
+            switch (tagOf(state)) {
+                .ready => return .ready,
+                .failed => return .failed,
+                .idle => return .discarded_or_stale,
+                else => {},
+            }
+            const elapsed = timer.read();
+            if (elapsed >= timeout_ns) return .timed_out;
+            std.Thread.Futex.timedWait(&self.event, observed, timeout_ns - elapsed) catch {};
+        }
     }
 
     /// Publish a request even if a warmup compile is already running. If a
@@ -296,7 +326,10 @@ pub const TaskState = struct {
             const next = pack(epoch, if (discard) .idle else if (success) .ready else .failed);
             if (@cmpxchgStrong(usize, &self.state.raw, old, next, .acq_rel, .acquire)) |seen| {
                 old = seen;
-            } else return if (discard) .discard else .retain;
+            } else {
+                self.notify();
+                return if (discard) .discard else .retain;
+            }
         }
         return .stale;
     }
@@ -383,7 +416,13 @@ pub fn PriorityQueues(comptime high_capacity: usize, comptime warm_capacity: usi
     return struct {
         const Self = @This();
         pub const Admission = enum { accepted, queue_full, defer_requested };
-        pub const Work = struct { token: usize, epoch: usize, requested: bool };
+        pub const Work = struct {
+            token: usize,
+            epoch: usize,
+            requested: bool,
+            // Overflow token remains owned until its separate release callback.
+            borrowed: bool = false,
+        };
         high: Ring(high_capacity),
         bumps: BumpBuffer(high_capacity),
         low: Ring(warm_capacity),
@@ -597,9 +636,10 @@ test "requested enqueue is FIFO but bump goes to the front" {
     try std.testing.expect(q.pop() == null);
 }
 
-/// A bounded-queue worker pool with futex-based parking. All caller
-/// owned tokens remain caller owned on rejection, including shutdown or full
-/// queues. The callback owns each accepted token, including stale entries.
+/// Experimental worker pool with futex-based parking. Legacy bounded-queue
+/// submissions transfer tokens directly to the callback. Managed node
+/// submissions borrow tokens during processing and transfer them to a release
+/// callback after all links have retired. Rejected tokens remain caller-owned.
 /// This is not yet connected to PSO result publication or Rust Arc lifetimes.
 pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usize, comptime warm_capacity: usize) type {
     if (worker_count == 0) @compileError("at least one worker is required");
@@ -610,7 +650,12 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
         pub const Submit = enum { accepted, warm_full, defer_requested, stopped, not_started };
         pub const Priority = enum { warm, requested, bump };
         pub const Process = *const fn (*anyopaque, Work) void;
+        pub const Overflow = DualOverflow(worker_count);
+        pub const OverflowSubmit = union(enum) { ring: u64, overflow: u64, exhausted, busy, stopped, not_started, invalid };
+        pub const Release = *const fn (*anyopaque, usize) void;
         queues: Queues,
+        overflow: Overflow = .{},
+        overflow_release: ?Release = null,
         // A futex epoch prevents missed wakeups without a pool-wide queue
         // mutex. Timed waits also bound the 32-bit epoch wraparound case.
         event: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -682,36 +727,91 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
             };
         }
 
+        /// The caller supplies an embedded node and a release callback before
+        /// starting workers. The overflow callback borrows its token; release
+        /// transfers ownership only after both links pass their hazard scans.
+        pub fn submitRequestedNode(self: *Self, node: *Overflow.Node, token: usize, epoch: usize) OverflowSubmit {
+            if (token == 0 or self.overflow_release == null) return .invalid;
+            if (self.stopping.load(.seq_cst)) return .stopped;
+            if (!self.running.load(.seq_cst)) return .not_started;
+            _ = self.publishers.fetchAdd(1, .seq_cst);
+            defer {
+                const old = self.publishers.fetchSub(1, .seq_cst);
+                if (old == 1 and self.stopping.load(.seq_cst)) self.notify(true);
+            }
+            if (self.stopping.load(.seq_cst)) return .stopped;
+            const result = self.overflow.admitToRing(node, token, epoch, &self.queues.high);
+            switch (result) {
+                .ring => |gen| { self.notify(false); return .{ .ring = gen }; },
+                .overflow => |gen| { self.notify(false); return .{ .overflow = gen }; },
+                .busy => return .busy,
+                .exhausted => return .exhausted,
+                .invalid => return .invalid,
+            }
+        }
+        pub fn bumpOverflow(self: *Self, node: *Overflow.Node, gen: u64) Overflow.Bump {
+            if (self.stopping.load(.seq_cst) or !self.running.load(.seq_cst)) return .unavailable;
+            _ = self.publishers.fetchAdd(1, .seq_cst);
+            defer {
+                const old = self.publishers.fetchSub(1, .seq_cst);
+                if (old == 1 and self.stopping.load(.seq_cst)) self.notify(true);
+            }
+            if (self.stopping.load(.seq_cst)) return .unavailable;
+            const result = self.overflow.bump(node, gen);
+            if (result == .accepted) self.notify(false);
+            return result;
+        }
+        fn processOverflow(ptr: *anyopaque, token: usize, epoch: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.process(self.context, .{ .token = token, .epoch = epoch, .requested = true, .borrowed = true });
+        }
+        fn collectOverflow(self: *Self) void {
+            if (self.overflow_release) |release| self.overflow.collect(self.context, release);
+        }
+        fn workOnce(self: *Self, slot: usize) bool {
+            self.collectOverflow();
+            if (self.overflow.runBump(slot, self, processOverflow)) return true;
+            if (self.queues.bumps.pop(slot)) |e| {
+                self.process(self.context, .{ .token = e.token, .epoch = e.epoch, .requested = true });
+                return true;
+            }
+            if (self.queues.high.popEntry()) |e| {
+                if (e.managed) {
+                    const node: *Overflow.Node = @ptrFromInt(e.token);
+                    self.overflow.runRing(node, self, processOverflow, self.context, self.overflow_release.?);
+                } else {
+                    self.process(self.context, .{ .token = e.token, .epoch = e.epoch, .requested = true });
+                }
+                return true;
+            }
+            if (self.overflow.runNormal(slot, self, processOverflow)) return true;
+            if (self.queues.low.popEntry()) |e| {
+                self.process(self.context, .{ .token = e.token, .epoch = e.epoch, .requested = false });
+                return true;
+            }
+            return false;
+        }
+
         fn worker(self: *Self, slot: usize) void {
             while (true) {
                 const observed = self.event.load(.seq_cst);
-                if (self.queues.popSlot(slot)) |work| {
-                    self.process(self.context, work);
-                    continue;
-                }
+                if (self.workOnce(slot)) continue;
                 if (self.stopping.load(.seq_cst) and self.publishers.load(.seq_cst) == 0) {
                     // A publisher can finish between the earlier empty pop
                     // and our quiescence check. Recheck after that observation.
-                    if (self.queues.popSlot(slot)) |work| {
-                        self.process(self.context, work);
-                        continue;
-                    }
+                    if (self.workOnce(slot)) continue;
                     return;
                 }
                 _ = self.sleepers.fetchAdd(1, .seq_cst);
                 // Retry after registering as a waiter: a concurrent publisher
                 // must either change the epoch or observe a registered waiter.
-                if (self.queues.popSlot(slot)) |work| {
+                if (self.workOnce(slot)) {
                     _ = self.sleepers.fetchSub(1, .seq_cst);
-                    self.process(self.context, work);
                     continue;
                 }
                 if (self.stopping.load(.seq_cst) and self.publishers.load(.seq_cst) == 0) {
                     _ = self.sleepers.fetchSub(1, .seq_cst);
-                    if (self.queues.popSlot(slot)) |work| {
-                        self.process(self.context, work);
-                        continue;
-                    }
+                    if (self.workOnce(slot)) continue;
                     return;
                 }
                 std.Thread.Futex.timedWait(&self.event, observed, 50 * std.time.ns_per_ms) catch {};
@@ -727,6 +827,8 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
             self.notify(true);
             for (self.threads[0..self.started]) |thread| thread.join();
             self.started = 0;
+            // Quiescence clears all worker hazards; finish deferred releases.
+            self.collectOverflow();
         }
     };
 }
@@ -791,14 +893,28 @@ test "failed warmup is retained as failure even when discard was allowed" {
 // with -lc so foreign-language callbacks run on pthread-compatible threads.
 const NativePool = WorkerPool(32, 4096, 131072);
 const NativeCallback = *const fn (?*anyopaque, usize, usize, u8) callconv(.C) void;
+const NativeCallbackV2 = *const fn (?*anyopaque, usize, usize, u8, u8) callconv(.C) void;
+const NativeRelease = *const fn (?*anyopaque, usize) callconv(.C) void;
 const NativeContext = struct {
     pool: NativePool,
     user: ?*anyopaque,
-    callback: NativeCallback,
+    callback: ?NativeCallback = null,
+    callback_v2: ?NativeCallbackV2 = null,
+    release: ?NativeRelease = null,
 
+    fn releaseOverflow(ptr: *anyopaque, token: usize) void {
+        const self: *NativeContext = @ptrCast(@alignCast(ptr));
+        self.release.?(self.user, token);
+    }
     fn process(ptr: *anyopaque, work: NativePool.Work) void {
         const self: *NativeContext = @ptrCast(@alignCast(ptr));
-        self.callback(self.user, work.token, work.epoch, @intFromBool(work.requested));
+        if (self.callback_v2) |callback| {
+            callback(self.user, work.token, work.epoch, @intFromBool(work.requested), @intFromBool(work.borrowed));
+        } else {
+            // The legacy API cannot submit overflow nodes.
+            std.debug.assert(!work.borrowed);
+            self.callback.?(self.user, work.token, work.epoch, @intFromBool(work.requested));
+        }
     }
 };
 
@@ -806,14 +922,60 @@ const NativeContext = struct {
 export fn larp_pso_pool_create(user: ?*anyopaque, callback: NativeCallback, workers: usize) callconv(.C) ?*NativeContext {
     if (workers == 0 or workers > 32) return null;
     const ctx = std.heap.page_allocator.create(NativeContext) catch return null;
-    ctx.user = user;
-    ctx.callback = callback;
+    ctx.* = .{ .pool = undefined, .user = user, .callback = callback };
     ctx.pool.init(ctx, NativeContext.process);
     ctx.pool.startCount(workers) catch {
         std.heap.page_allocator.destroy(ctx);
         return null;
     };
     return ctx;
+}
+
+/// Version 2 distinguishes legacy callback-owned tokens from managed borrowed
+/// tokens. A managed token is released after all of its links are safe.
+export fn larp_pso_pool_create_v2(user: ?*anyopaque, callback: NativeCallbackV2, release: NativeRelease, workers: usize) callconv(.C) ?*NativeContext {
+    if (workers == 0 or workers > 32) return null;
+    const ctx = std.heap.page_allocator.create(NativeContext) catch return null;
+    ctx.* = .{ .pool = undefined, .user = user, .callback_v2 = callback, .release = release };
+    ctx.pool.init(ctx, NativeContext.process);
+    ctx.pool.overflow_release = NativeContext.releaseOverflow;
+    ctx.pool.startCount(workers) catch {
+        std.heap.page_allocator.destroy(ctx);
+        return null;
+    };
+    return ctx;
+}
+
+/// Allocate storage as part of the caller-owned Pending; initialize only when
+/// no worker can access it. Never move it while either queue owns a link.
+export fn larp_pso_node_size() callconv(.C) usize { return @sizeOf(NativePool.Overflow.Node); }
+export fn larp_pso_node_align() callconv(.C) usize { return @alignOf(NativePool.Overflow.Node); }
+export fn larp_pso_node_init(node: *NativePool.Overflow.Node) callconv(.C) void { node.* = .{}; }
+
+/// Returns 1 ring, 2 overflow (generation written), 3 generation exhausted,
+/// 4 node busy, 5 stopped, 6 not started, 0 invalid. Ownership transfers only
+/// for 1 and 2. This does not implement the production Pending state machine.
+export fn larp_pso_pool_submit_node(ctx: *NativeContext, node: *NativePool.Overflow.Node, token: usize, epoch: usize, generation: *u64) callconv(.C) u8 {
+    if (ctx.callback_v2 == null) return 0;
+    return switch (ctx.pool.submitRequestedNode(node, token, epoch)) {
+        .ring => |gen| result: { generation.* = gen; break :result 1; },
+        .overflow => |gen| result: { generation.* = gen; break :result 2; },
+        .exhausted => 3,
+        .busy => 4,
+        .stopped => 5,
+        .not_started => 6,
+        .invalid => 0,
+    };
+}
+/// The caller must retain a reference protecting the node throughout the call.
+/// Returns 1 accepted, 2 already bumped, 0 unavailable.
+export fn larp_pso_pool_bump_node(ctx: *NativeContext, node: *NativePool.Overflow.Node, generation: u64) callconv(.C) u8 {
+    if (ctx.callback_v2 == null) return 0;
+    return switch (ctx.pool.bumpOverflow(node, generation)) {
+        .accepted => 1,
+        .already_bumped => 2,
+        .unavailable => 0,
+    };
 }
 
 /// `priority`: 0 warm, 1 requested FIFO, 2 requested bump. Return values:
@@ -1477,4 +1639,392 @@ test "stale bump generation cannot mark a reused node" {
         try std.testing.expect(stack.pop(0).? == &node);
         try std.testing.expect(stack.recycle(&node));
     }
+}
+
+/// Managed two-link core. Each intrusive link holds one count until its own
+/// hazard scan and, if it won the claim, its callback have both completed.
+/// The ring owns its link through callback completion; both paths share claim
+/// and retirement ownership. This is not connected to production Pending.
+pub fn DualOverflow(comptime consumers: usize) type {
+    return struct {
+        const Self = @This();
+        const Stack = HazardStack(consumers);
+        const linked: u64 = 1;
+        const bumped: u64 = 2;
+        const claimed: u64 = 4;
+        const preparing: u64 = 8;
+        const link_unit: u64 = 1 << 8;
+        const link_mask: u64 = 0xff << 8;
+        const gen_shift = 16;
+        const max_gen: u64 = std.math.maxInt(u48);
+
+        pub const Node = struct {
+            normal: Stack.Node = .{},
+            bump: Stack.Node = .{},
+            state: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+            token: usize = 0,
+            work_epoch: usize = 0,
+        };
+        pub const Admit = union(enum) { accepted: u64, busy, exhausted, invalid };
+        pub const QueueAdmit = union(enum) { ring: u64, overflow: u64, busy, exhausted, invalid };
+        pub const Bump = enum { accepted, already_bumped, unavailable };
+        pub const Process = *const fn (*anyopaque, usize, usize) void;
+        pub const Release = *const fn (*anyopaque, usize) void;
+        normal: Stack = .{},
+        bumps: Stack = .{},
+        generations: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+        fn nextGeneration(self: *Self) ?u64 {
+            var value = self.generations.load(.seq_cst);
+            while (value < max_gen) {
+                if (self.generations.cmpxchgStrong(value, value + 1, .seq_cst, .seq_cst)) |actual| {
+                    value = actual;
+                } else return value + 1;
+            }
+            return null;
+        }
+        /// On accepted, transfers exactly one token. All other results leave
+        /// ownership with the caller. The node stays at a stable address.
+        fn prepare(self: *Self, node: *Node, token: usize, work_epoch: usize) Admit {
+            if (token == 0) return .invalid;
+            const gen = self.nextGeneration() orelse return .exhausted;
+            var old = node.state.load(.seq_cst);
+            while (true) {
+                if (old & (link_mask | preparing) != 0) return .busy;
+                const reserved = (gen << gen_shift) | link_unit | preparing;
+                if (node.state.cmpxchgStrong(old, reserved, .seq_cst, .seq_cst)) |actual| {
+                    old = actual;
+                } else break;
+            }
+            node.token = token;
+            node.work_epoch = work_epoch;
+            node.state.store((gen << gen_shift) | link_unit | linked, .seq_cst);
+            return .{ .accepted = gen };
+        }
+        pub fn admit(self: *Self, node: *Node, token: usize, work_epoch: usize) Admit {
+            const result = self.prepare(node, token, work_epoch);
+            if (result == .accepted) {
+                const gen = result.accepted;
+                if (!self.normal.push(&node.normal, .{ .token = @intFromPtr(node), .epoch = gen })) unreachable;
+            }
+            return result;
+        }
+        pub fn admitToRing(self: *Self, node: *Node, token: usize, work_epoch: usize, ring: anytype) QueueAdmit {
+            const result = self.prepare(node, token, work_epoch);
+            const gen = switch (result) {
+                .accepted => |value| value,
+                .busy => return .busy,
+                .exhausted => return .exhausted,
+                .invalid => return .invalid,
+            };
+            if (ring.pushEntry(.{ .token = @intFromPtr(node), .epoch = gen, .managed = true })) return .{ .ring = gen };
+            if (!self.normal.push(&node.normal, .{ .token = @intFromPtr(node), .epoch = gen })) unreachable;
+            return .{ .overflow = gen };
+        }
+        /// Caller must retain its own reference to node during this operation.
+        pub fn bump(self: *Self, node: *Node, gen: u64) Bump {
+            var old = node.state.load(.seq_cst);
+            while (true) {
+                if (gen > max_gen or old >> gen_shift != gen or old & linked == 0 or old & claimed != 0) return .unavailable;
+                if (old & bumped != 0) return .already_bumped;
+                // Reserve before publishing, so the normal branch cannot
+                // release the token while this publisher is paused.
+                const next = (old + link_unit) | bumped;
+                if (node.state.cmpxchgStrong(old, next, .seq_cst, .seq_cst)) |actual| {
+                    old = actual;
+                } else break;
+            }
+            if (!self.bumps.push(&node.bump, .{ .token = @intFromPtr(node), .epoch = gen })) unreachable;
+            return .accepted;
+        }
+        /// Consume at most one link. The winning callback runs with its link
+        /// still owned; no callback may unwind through a foreign ABI.
+        pub fn runBump(self: *Self, slot: usize, context: *anyopaque, process: Process) bool {
+            const link = self.bumps.pop(slot) orelse return false;
+            self.runLink(&self.bumps, link, context, process);
+            return true;
+        }
+        pub fn runNormal(self: *Self, slot: usize, context: *anyopaque, process: Process) bool {
+            const link = self.normal.pop(slot) orelse return false;
+            self.runLink(&self.normal, link, context, process);
+            return true;
+        }
+        pub fn runOne(self: *Self, slot: usize, context: *anyopaque, process: Process) bool {
+            return self.runBump(slot, context, process) or self.runNormal(slot, context, process);
+        }
+        fn runClaim(node: *Node, context: *anyopaque, process: Process) void {
+            var state = node.state.load(.seq_cst);
+            while (state & claimed == 0) {
+                if (node.state.cmpxchgStrong(state, state | claimed, .seq_cst, .seq_cst)) |actual| {
+                    state = actual;
+                } else {
+                    process(context, node.token, node.work_epoch);
+                    break;
+                }
+            }
+        }
+        fn releaseLink(node: *Node, context: *anyopaque, release: Release) void {
+            const token = node.token;
+            const old = node.state.fetchSub(link_unit, .seq_cst);
+            std.debug.assert(old & link_mask != 0);
+            if (old & link_mask == link_unit) release(context, token);
+        }
+        fn runLink(_: *Self, stack: *Stack, link: *Stack.Node, context: *anyopaque, process: Process) void {
+            const node: *Node = @ptrFromInt(link.entry.token);
+            runClaim(node, context, process);
+            if (!stack.retire(link)) unreachable;
+        }
+        pub fn runRing(_: *Self, node: *Node, process_context: *anyopaque, process: Process, release_context: *anyopaque, release: Release) void {
+            runClaim(node, process_context, process);
+            // The ring slot owns the link until callback completion. Unlike a
+            // Treiber node it has no outstanding hazard readers after pop.
+            releaseLink(node, release_context, release);
+        }
+        const Collector = struct {
+            context: *anyopaque,
+            release: Release,
+            fn complete(ptr: *anyopaque, _: *Stack.Node, entry: Entry) void {
+                const c: *@This() = @ptrCast(@alignCast(ptr));
+                const node: *Node = @ptrFromInt(entry.token);
+                releaseLink(node, c.context, c.release);
+            }
+        };
+        pub fn collect(self: *Self, context: *anyopaque, release: Release) void {
+            var c = Collector{ .context = context, .release = release };
+            _ = self.bumps.collect(&c, Collector.complete);
+            _ = self.normal.collect(&c, Collector.complete);
+        }
+    };
+}
+
+test "dual overflow prioritizes bumps and waits for both hazard scans" {
+    const Q = DualOverflow(2);
+    const T = struct {
+        processed: [4]usize = .{0, 0, 0, 0},
+        n: usize = 0,
+        releases: [4]usize = .{0, 0, 0, 0},
+        fn process(ptr: *anyopaque, token: usize, _: usize) void {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            t.processed[t.n] = token;
+            t.n += 1;
+        }
+        fn release(ptr: *anyopaque, token: usize) void {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            t.releases[token] += 1;
+        }
+    };
+    var q: Q = .{};
+    var nodes = [_]Q.Node{.{}} ** 3;
+    var t: T = .{};
+    const one = q.admit(&nodes[0], 1, 0).accepted;
+    const two = q.admit(&nodes[1], 2, 0).accepted;
+    _ = q.admit(&nodes[2], 3, 0).accepted;
+    try std.testing.expectEqual(Q.Bump.accepted, q.bump(&nodes[1], two));
+    try std.testing.expectEqual(Q.Bump.already_bumped, q.bump(&nodes[1], two));
+    try std.testing.expect(q.runOne(1, &t, T.process));
+    try std.testing.expectEqual(@as(usize, 2), t.processed[0]);
+    // Another consumer is still observing the bump link after it was popped.
+    q.bumps.hazards[0].store(&nodes[1].bump, .seq_cst);
+    while (q.runOne(1, &t, T.process)) {}
+    q.collect(&t, T.release);
+    try std.testing.expectEqual(@as(usize, 0), t.releases[2]);
+    try std.testing.expectEqual(@as(usize, 1), t.releases[1]);
+    try std.testing.expectEqual(@as(usize, 1), t.releases[3]);
+    q.bumps.hazards[0].store(null, .seq_cst);
+    q.collect(&t, T.release);
+    try std.testing.expectEqual(@as(usize, 1), t.releases[2]);
+    try std.testing.expectEqual(@as(usize, 3), t.n);
+    const next = q.admit(&nodes[0], 1, 0).accepted;
+    try std.testing.expect(next > one);
+    try std.testing.expectEqual(Q.Bump.unavailable, q.bump(&nodes[0], one));
+    try std.testing.expect(q.runOne(1, &t, T.process));
+    q.collect(&t, T.release);
+    try std.testing.expectEqual(@as(usize, 2), t.releases[1]);
+}
+
+test "dual overflow generation exhausts instead of wrapping" {
+    const Q = DualOverflow(1);
+    var q: Q = .{};
+    var node: Q.Node = .{};
+    q.generations.store(std.math.maxInt(u48) - 1, .seq_cst);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u48)), q.admit(&node, 1, 0).accepted);
+    var other: Q.Node = .{};
+    try std.testing.expect(q.admit(&other, 2, 0) == .exhausted);
+}
+
+test "worker pool handles requested overflow and drains retirement on stop" {
+    const P = WorkerPool(1, 2, 2);
+    const C = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+        count: std.atomic.Value(usize) = .init(0),
+        releases: std.atomic.Value(usize) = .init(0),
+        order: [4]usize = .{ 0, 0, 0, 0 },
+        fn process(ctx: *anyopaque, work: P.Work) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(work.borrowed == (work.token == 4));
+            if (work.token == 1) {
+                c.started.store(true, .release);
+                while (!c.proceed.load(.acquire)) std.atomic.spinLoopHint();
+            }
+            const i = c.count.fetchAdd(1, .seq_cst);
+            c.order[i] = work.token;
+        }
+        fn release(ctx: *anyopaque, token: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(token == 4);
+            _ = c.releases.fetchAdd(1, .seq_cst);
+        }
+    };
+    var context: C = .{};
+    var pool: P = undefined;
+    pool.init(&context, C.process);
+    pool.overflow_release = C.release;
+    try pool.start();
+    var nodes = [_]P.Overflow.Node{.{}} ** 4;
+    try std.testing.expect(pool.submit(1, 10, .requested) == .accepted);
+    while (!context.started.load(.acquire)) std.atomic.spinLoopHint();
+    try std.testing.expect(pool.submit(2, 20, .requested) == .accepted);
+    try std.testing.expect(pool.submit(3, 30, .requested) == .accepted);
+    const gen = pool.submitRequestedNode(&nodes[3], 4, 40).overflow;
+    try std.testing.expectEqual(P.Overflow.Bump.accepted, pool.bumpOverflow(&nodes[3], gen));
+    context.proceed.store(true, .release);
+    pool.stop();
+    try std.testing.expectEqual(@as(usize, 4), context.count.load(.seq_cst));
+    try std.testing.expectEqualSlices(usize, &.{ 1, 4, 2, 3 }, &context.order);
+    try std.testing.expectEqual(@as(usize, 1), context.releases.load(.seq_cst));
+}
+
+test "C ABI overflow separates borrowed process from ownership release" {
+    const C = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+        borrowed: std.atomic.Value(usize) = .init(0),
+        released: std.atomic.Value(usize) = .init(0),
+        processed: std.atomic.Value(usize) = .init(0),
+        fn process(user: ?*anyopaque, token: usize, _: usize, _: u8, borrowed: u8) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            if (token == 1) {
+                c.entered.store(true, .release);
+                while (!c.proceed.load(.acquire)) std.atomic.spinLoopHint();
+            }
+            if (borrowed != 0) _ = c.borrowed.fetchAdd(1, .seq_cst);
+            _ = c.processed.fetchAdd(1, .seq_cst);
+        }
+        fn release(user: ?*anyopaque, _: usize) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            _ = c.released.fetchAdd(1, .seq_cst);
+        }
+    };
+    var context: C = .{};
+    const pool = larp_pso_pool_create_v2(&context, C.process, C.release, 1).?;
+    var node: NativePool.Overflow.Node = undefined;
+    larp_pso_node_init(&node);
+    var gen: u64 = 0;
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_pool_submit(pool, 1, 0, 1));
+    while (!context.entered.load(.acquire)) std.atomic.spinLoopHint();
+    for (0..4096) |i| try std.testing.expectEqual(@as(u8, 1), larp_pso_pool_submit(pool, i + 2, 0, 1));
+    try std.testing.expectEqual(@as(u8, 2), larp_pso_pool_submit_node(pool, &node, 4098, 0, &gen));
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_pool_bump_node(pool, &node, gen));
+    context.proceed.store(true, .release);
+    larp_pso_pool_destroy(pool);
+    try std.testing.expectEqual(@as(usize, 4098), context.processed.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), context.borrowed.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), context.released.load(.seq_cst));
+}
+
+test "intrusive bump of ring entry precedes FIFO and reclaims once" {
+    const P = WorkerPool(1, 4, 2);
+    const C = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        go: std.atomic.Value(bool) = .init(false),
+        order: [4]usize = .{ 0, 0, 0, 0 },
+        n: usize = 0,
+        released: [5]usize = .{ 0, 0, 0, 0, 0 },
+        fn process(ptr: *anyopaque, w: P.Work) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            if (w.token == 1) {
+                c.started.store(true, .release);
+                while (!c.go.load(.acquire)) std.atomic.spinLoopHint();
+            } else std.debug.assert(w.borrowed);
+            c.order[c.n] = w.token;
+            c.n += 1;
+        }
+        fn release(ptr: *anyopaque, token: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.released[token] += 1;
+        }
+    };
+    var c: C = .{};
+    var p: P = undefined;
+    p.init(&c, C.process);
+    p.overflow_release = C.release;
+    try p.start();
+    var nodes = [_]P.Overflow.Node{.{}} ** 3;
+    try std.testing.expect(p.submit(1, 0, .requested) == .accepted);
+    while (!c.started.load(.acquire)) std.atomic.spinLoopHint();
+    _ = p.submitRequestedNode(&nodes[0], 2, 0).ring;
+    const gen = p.submitRequestedNode(&nodes[1], 3, 0).ring;
+    _ = p.submitRequestedNode(&nodes[2], 4, 0).ring;
+    try std.testing.expectEqual(P.Overflow.Bump.accepted, p.bumpOverflow(&nodes[1], gen));
+    try std.testing.expectEqual(P.Overflow.Bump.already_bumped, p.bumpOverflow(&nodes[1], gen));
+    c.go.store(true, .release);
+    p.stop();
+    try std.testing.expectEqualSlices(usize, &.{ 1, 3, 2, 4 }, &c.order);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0, 1, 1, 1 }, &c.released);
+}
+
+test "task wait wakes for published completion and cancellation" {
+    const T = struct {
+        task: TaskState = .{},
+        result: TaskState.WaitResult = .timed_out,
+        epoch: usize = 0,
+        fn wait(self: *@This()) void {
+            self.result = self.task.waitTerminal(self.epoch, 5 * std.time.ns_per_s);
+        }
+    };
+    var t: T = .{};
+    t.epoch = t.task.warm().?;
+    try std.testing.expect(t.task.claim(t.epoch, false));
+    const thread = try std.Thread.spawn(.{}, T.wait, .{&t});
+    try std.testing.expectEqual(TaskState.RequestKind.compiling, t.task.request().kind);
+    try std.testing.expectEqual(TaskState.Completion.retain, t.task.finish(t.epoch, true, true));
+    thread.join();
+    try std.testing.expectEqual(TaskState.WaitResult.ready, t.result);
+    var cancelled: TaskState = .{};
+    const epoch = cancelled.warm().?;
+    try std.testing.expect(cancelled.cancelWarmQueued(epoch));
+    try std.testing.expectEqual(TaskState.WaitResult.discarded_or_stale, cancelled.waitTerminal(epoch, std.time.ns_per_ms));
+}
+
+test "repeated bump coalesces and preserves insertion order" {
+    const Q = DualOverflow(1);
+    const C = struct {
+        order: [3]usize = .{ 0, 0, 0 },
+        count: usize = 0,
+        released: [4]usize = .{ 0, 0, 0, 0 },
+        fn process(ptr: *anyopaque, token: usize, _: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.order[c.count] = token;
+            c.count += 1;
+        }
+        fn release(ptr: *anyopaque, token: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.released[token] += 1;
+        }
+    };
+    var q: Q = .{};
+    var n = [_]Q.Node{.{}} ** 3;
+    var c: C = .{};
+    const a = q.admit(&n[0], 1, 0).accepted;
+    const b = q.admit(&n[1], 2, 0).accepted;
+    const d = q.admit(&n[2], 3, 0).accepted;
+    try std.testing.expectEqual(Q.Bump.accepted, q.bump(&n[0], a));
+    try std.testing.expectEqual(Q.Bump.accepted, q.bump(&n[1], b));
+    try std.testing.expectEqual(Q.Bump.accepted, q.bump(&n[2], d));
+    try std.testing.expectEqual(Q.Bump.already_bumped, q.bump(&n[0], a));
+    while (q.runOne(0, &c, C.process)) {}
+    q.collect(&c, C.release);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 2, 1 }, &c.order);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 1, 1 }, &c.released);
 }

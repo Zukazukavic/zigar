@@ -38,11 +38,24 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+// Experimental ABI storage used by the Windows ownership test only. The
+// Zig-reported size and alignment are checked before initialization.
+#[cfg(all(test, feature = "zig-pso-prototype"))]
+#[repr(C, align(16))]
+struct ZigPsoTestNode(std::cell::UnsafeCell<[std::mem::MaybeUninit<u8>; 256]>);
+
+#[cfg(all(test, feature = "zig-pso-prototype"))]
+impl ZigPsoTestNode {
+    fn new() -> Self { Self(std::cell::UnsafeCell::new([std::mem::MaybeUninit::uninit(); 256])) }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    #[cfg(all(test, feature = "zig-pso-prototype"))]
+    zig_test_node: ZigPsoTestNode,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -82,6 +95,8 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            #[cfg(all(test, feature = "zig-pso-prototype"))]
+            zig_test_node: ZigPsoTestNode::new(),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -102,6 +117,8 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            #[cfg(all(test, feature = "zig-pso-prototype"))]
+            zig_test_node: ZigPsoTestNode::new(),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -1632,7 +1649,12 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
         unsafe extern "C" {
-            fn larp_pso_pool_create(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8), workers: usize) -> *mut c_void;
+            fn larp_pso_pool_create_v2(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8, u8), release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
+            fn larp_pso_node_size() -> usize;
+            fn larp_pso_node_align() -> usize;
+            fn larp_pso_node_init(node: *mut c_void);
+            fn larp_pso_pool_submit_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, gen: *mut u64) -> u8;
+            fn larp_pso_pool_bump_node(pool: *mut c_void, node: *mut c_void, gen: u64) -> u8;
             fn larp_pso_pool_submit(pool: *mut c_void, token: usize, epoch: usize, priority: u8) -> u8;
             fn larp_pso_pool_destroy(pool: *mut c_void);
         }
@@ -1671,7 +1693,7 @@ mod tests {
         fn fake(releases: &Arc<AtomicUsize>) -> *mut c_void {
             Box::into_raw(Box::new(FakeCom { vtable: &VTABLE, refs: AtomicU32::new(1), releases: Arc::clone(releases) })).cast()
         }
-        struct Hooks { allow: AtomicBool, started: AtomicBool, completed: AtomicUsize }
+        struct Hooks { allow: AtomicBool, started: AtomicBool, completed: AtomicUsize, borrowed: AtomicUsize, reclaimed: AtomicUsize }
         struct Pool<'a> { raw: *mut c_void, hooks: &'a Hooks }
         impl Drop for Pool<'_> {
             fn drop(&mut self) {
@@ -1679,14 +1701,25 @@ mod tests {
                 unsafe { larp_pso_pool_destroy(self.raw) };
             }
         }
-        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u8) {
-            // One accepted token owns exactly one Arc::into_raw reference.
+        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u8, borrowed: u8) {
             let hooks = unsafe { &*context.cast::<Hooks>() };
             hooks.started.store(true, Ordering::Release);
             while !hooks.allow.load(Ordering::Acquire) { std::thread::yield_now(); }
-            let pending = unsafe { Arc::from_raw(token as *const Pending) };
+            if borrowed != 0 {
+                // The managed link retains the Arc until reclaim, after both
+                // ring/overflow links and their hazard scans have completed.
+                let pending = unsafe { &*(token as *const Pending) };
+                assert!(pending.made.get().is_some());
+                hooks.borrowed.fetch_add(1, Ordering::SeqCst);
+            } else {
+                drop(unsafe { Arc::from_raw(token as *const Pending) });
+            }
             hooks.completed.fetch_add(1, Ordering::SeqCst);
-            drop(pending);
+        }
+        unsafe extern "C" fn reclaim(context: *mut c_void, token: usize) {
+            let hooks = unsafe { &*context.cast::<Hooks>() };
+            hooks.reclaimed.fetch_add(1, Ordering::SeqCst);
+            drop(unsafe { Arc::from_raw(token as *const Pending) });
         }
         let releases = Arc::new(AtomicUsize::new(0));
         // SAFETY: the fake vtable is valid for IUnknown release, the only
@@ -1702,8 +1735,13 @@ mod tests {
         };
         assert!(pending.made.set(Some(pipeline)).is_ok());
         let weak = Arc::downgrade(&pending);
-        let hooks = Hooks { allow: AtomicBool::new(false), started: AtomicBool::new(false), completed: AtomicUsize::new(0) };
-        let pool = unsafe { larp_pso_pool_create(std::ptr::from_ref(&hooks).cast_mut().cast(), process, 1) };
+        let node = pending.zig_test_node.0.get().cast::<c_void>();
+        assert!(unsafe { larp_pso_node_size() } <= std::mem::size_of::<ZigPsoTestNode>());
+        assert!(unsafe { larp_pso_node_align() } <= std::mem::align_of::<ZigPsoTestNode>());
+        // The allocation is now stable inside Arc and is unpublished.
+        unsafe { larp_pso_node_init(node) };
+        let hooks = Hooks { allow: AtomicBool::new(false), started: AtomicBool::new(false), completed: AtomicUsize::new(0), borrowed: AtomicUsize::new(0), reclaimed: AtomicUsize::new(0) };
+        let pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&hooks).cast_mut().cast(), process, reclaim, 1) };
         assert!(!pool.is_null());
         let guard = Pool { raw: pool, hooks: &hooks };
         let submit = |epoch: usize| {
@@ -1719,13 +1757,21 @@ mod tests {
             std::thread::yield_now();
         }
         for epoch in 1..=4096 { assert_eq!(submit(epoch), 1); }
-        assert_eq!(submit(4097), 3);
+        let raw = Arc::into_raw(Arc::clone(&pending)) as usize;
+        let mut generation = 0;
+        let status = unsafe { larp_pso_pool_submit_node(pool, node, raw, 4097, &mut generation) };
+        if status != 1 && status != 2 { drop(unsafe { Arc::from_raw(raw as *const Pending) }); }
+        assert_eq!(status, 2, "full requested ring must spill into Pending node");
+        assert_eq!(unsafe { larp_pso_pool_bump_node(pool, node, generation) }, 1);
+        assert_eq!(unsafe { larp_pso_pool_bump_node(pool, node, generation) }, 2);
         drop(submit);
         drop(pending);
         assert!(weak.upgrade().is_some());
         assert_eq!(releases.load(Ordering::SeqCst), 0);
         drop(guard);
-        assert_eq!(hooks.completed.load(Ordering::SeqCst), 4097);
+        assert_eq!(hooks.completed.load(Ordering::SeqCst), 4098);
+        assert_eq!(hooks.borrowed.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks.reclaimed.load(Ordering::SeqCst), 1);
         assert!(weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 2);
     }

@@ -540,3 +540,39 @@ Elixir не является нативным C ABI компонентом в т
   Для двух ссылок нельзя освобождать общий Arc по последнему извлечению, пока
   остаются hazard на любой из двух ссылок или выполняется callback: нужен
   общий retirement и владение на время выполнения. Production не переключён.
+
+- [~] В рабочем дереве добавлен не подключённый к pool `DualOverflow`:
+  две hazard-защищённые связи удерживают токен до завершения каждой
+  обработки и hazard scan; генератор u48 отказывает при исчерпании без wrap.
+  Есть локальные тесты порядка, обоих scans и исчерпания. Это не production:
+  ещё нужны интеграция в очереди/worker wakeup, реальный `Arc<Pending>`,
+  политика исчерпания без потери запроса, конкурентные FFI/COM тесты и CI.
+- [~] Экспериментальный worker pool теперь может принимать requested с
+  caller-owned узлом: при полном ring использует `DualOverflow`, опрашивает
+  bump перед FIFO и normal overflow после FIFO, повторяет retirement scan и
+  после join выполняет финальный scan. На saturation возвращается отдельный
+  статус исчерпания поколения. Проверен локальный порядок и единичный release.
+  C ABI и production `make.rs` этого пути ещё не используют. Задачи в ring,
+  warmup promotion, повторный bump и владение реальным Pending требуют общей
+  state machine и проверок; текущий bounded bump по-прежнему может отказать.
+- [~] Экспериментальный C ABI v2 предоставляет caller-embedded node,
+  distinct borrowed/owned callbacks и отдельное освобождение после scans.
+  Тест saturation и bump выполнен в Zig через C ABI, но не через Rust
+  `Pending`; layout и время жизни узла в Rust ещё не подключены. Это не
+  единая state machine, не устраняет отказы bump для ring и не production.
+- [~] В рабочем дереве экспериментальный managed ring теперь учитывает свою
+  связь в том же u64, что intrusive bump; CAS claim исключает повторный
+  callback, а release ожидает извлечение ring и hazard scan bump. Локальный
+  тест bump из середины FIFO прошёл. Повторный bump уже связанного узла пока
+  coalesced и не перемещает его перед более поздними bump; общая state machine
+  warmup/Ready и integration с `Pending` остаются незавершёнными.
+- [~] По обновлённому требованию fast-slot удалён: повторный bump на уже
+  связанном узле является no-op. LIFO сохраняется по времени первоначальной
+  вставки, повторный bump не меняет место узла. Экспериментальный TaskState
+  имеет futex-ожидание и сигнализацию завершения; он ещё не объединён с
+  DualOverflow и не управляет публикацией production PSO. `make.rs` не
+  переключён, CI для незакоммиченного набора не выполнялся.
+- [~] Фича `zig-pso-prototype` использует в существующем Windows FFI-тесте
+  поле узла внутри реального `Pending`, ABI v2 с borrowed/reclaim, saturate,
+  bump и COM test doubles. Эта проверка не подключает scheduler к runtime:
+  `TaskState` и `DualOverflow` ещё раздельны, рабочий make.rs остаётся Rust.
