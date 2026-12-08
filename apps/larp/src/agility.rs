@@ -57,6 +57,14 @@ pub fn choose() {
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
 fn agility_version(dll: &[u8]) -> Option<u32> {
+    #[cfg(feature = "zig-texture")]
+    { return zig_version(dll, larp_zig_agility_version); }
+    #[cfg(not(feature = "zig-texture"))]
+    agility_version_rust(dll)
+}
+
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn agility_version_rust(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
     let at = dll.windows(4).position(|w| w == signature)?;
     let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
@@ -79,6 +87,27 @@ fn os_runtime() -> u32 {
 
 /// The `D3D12SDKVersion` a `D3D12Core.dll` exports (a PE32+ data export).
 fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
+    #[cfg(feature = "zig-texture")]
+    { return zig_version(dll, larp_zig_exported_sdk_version); }
+    #[cfg(not(feature = "zig-texture"))]
+    exported_sdk_version_rust(dll)
+}
+
+#[cfg(feature = "zig-texture")]
+unsafe extern "C" {
+    fn larp_zig_agility_version(ptr: *const u8, len: usize, out: *mut u32) -> bool;
+    fn larp_zig_exported_sdk_version(ptr: *const u8, len: usize, out: *mut u32) -> bool;
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_version(dll: &[u8], parse: unsafe extern "C" fn(*const u8, usize, *mut u32) -> bool) -> Option<u32> {
+    let mut out = 0;
+    // SAFETY: Zig reads only the input slice and writes one initialized u32.
+    unsafe { parse(dll.as_ptr(), dll.len(), &mut out) }.then_some(out)
+}
+
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn exported_sdk_version_rust(dll: &[u8]) -> Option<u32> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
     let pe = u32_at(0x3c)? as usize;
@@ -146,6 +175,57 @@ mod tests {
     fn a_system_file_version_is_no_agility_runtime() {
         assert_eq!(agility_version(&fixed(10, 0)), None);
         assert_eq!(agility_version(b"no version here"), None);
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_frontend_pe_version_parity() {
+        let mut image = vec![0u8; 0x400];
+        fn put16(b: &mut [u8], at: usize, v: u16) { b[at..at + 2].copy_from_slice(&v.to_le_bytes()); }
+        fn put32(b: &mut [u8], at: usize, v: u32) { b[at..at + 4].copy_from_slice(&v.to_le_bytes()); }
+        put32(&mut image, 0x3c, 0x80);
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut image, 0x86, 1);
+        put16(&mut image, 0x94, 0xf0);
+        put16(&mut image, 0x98, 0x20b);
+        put32(&mut image, 0x98 + 112, 0x1000);
+        let section = 0x98 + 0xf0;
+        put32(&mut image, section + 8, 0x200);
+        put32(&mut image, section + 12, 0x1000);
+        put32(&mut image, section + 16, 0x200);
+        put32(&mut image, section + 20, 0x200);
+        put32(&mut image, 0x200 + 24, 1);
+        put32(&mut image, 0x200 + 28, 0x1040);
+        put32(&mut image, 0x200 + 32, 0x1044);
+        put32(&mut image, 0x200 + 36, 0x1048);
+        put32(&mut image, 0x240, 0x1080);
+        put32(&mut image, 0x244, 0x1060);
+        put16(&mut image, 0x248, 0);
+        image[0x260..0x270].copy_from_slice(b"D3D12SDKVersion\0");
+        put32(&mut image, 0x280, 620);
+        assert_eq!(exported_sdk_version(&image), Some(620));
+        // A corrupt name count must not turn a small PE into billions of
+        // iterations. No other name pointer in this fixture is valid.
+        put32(&mut image, 0x200 + 24, u32::MAX);
+        image[0x260] = b'X';
+        assert_eq!(exported_sdk_version(&image), None);
+        image[0x260] = b'D';
+        put32(&mut image, 0x200 + 24, 1);
+        for len in 0..=image.len() {
+            assert_eq!(exported_sdk_version(&image[..len]), exported_sdk_version_rust(&image[..len]), "length {len}");
+        }
+        for offset in 0..image.len() {
+            let saved = image[offset];
+            image[offset] ^= 0x55;
+            assert_eq!(exported_sdk_version(&image), exported_sdk_version_rust(&image), "mutated {offset}");
+            image[offset] = saved;
+        }
+        for major in [0, 1, 2, 10, u16::MAX as u32] {
+            for minor in [0, 599, 600, 620, u16::MAX as u32] {
+                let fixed = fixed(major, minor);
+                assert_eq!(agility_version(&fixed), agility_version_rust(&fixed));
+            }
+        }
     }
 
     #[test]

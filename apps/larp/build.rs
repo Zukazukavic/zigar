@@ -36,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../src/frontend.zig");
     println!("cargo:rerun-if-changed=../../src/main.zig");
+    println!("cargo:rerun-if-changed=../../src/pe_version.zig");
     println!("cargo:rerun-if-env-changed=ZIG");
     if std::env::var_os("CARGO_FEATURE_ZIG_TEXTURE").is_some() {
         let target = std::env::var("TARGET").expect("Cargo TARGET");
