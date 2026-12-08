@@ -18,12 +18,14 @@ comptime {
     _ = @import("bcpack.zig");
     _ = @import("bcpack_lanes.zig");
     _ = @import("bcpack_bc6.zig");
+    _ = @import("bcpack_bc7.zig");
 }
 test {
     _ = @import("texture_layout.zig");
     _ = @import("bcpack.zig");
     _ = @import("bcpack_lanes.zig");
     _ = @import("bcpack_bc6.zig");
+    _ = @import("bcpack_bc7.zig");
 }
 
 pub const Direction = enum { detile, tile };

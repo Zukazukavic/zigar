@@ -43,13 +43,14 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 6] = [
+pub const IDENTITY: [&[u8]; 7] = [
     include_bytes!("bcpack.rs"),
     include_bytes!("bcpack/avx2.rs"),
     BUILTIN,
     if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack.zig") } else { b"rust-plain-bcpack" },
     if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack_lanes.zig") } else { b"rust-scalar-lanes" },
     if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack_bc6.zig") } else { b"rust-bc6" },
+    if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack_bc7.zig") } else { b"rust-bc7" },
 ];
 
 /// Bytes of the table file (see [`Tables::parse`]).
@@ -85,6 +86,7 @@ struct Bc6Ix {
     ix: [i16; 16],
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Bc7Ep {
     ctrl: u16,
@@ -92,6 +94,7 @@ struct Bc7Ep {
     rows: [[u16; 8]; 3],
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Bc7Ix {
     bits: [u8; 2],
@@ -123,6 +126,11 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    // Built once with the tables, not reallocated for each decoded chunk.
+    #[cfg(feature = "zig-texture")]
+    zig_bc6: Vec<ZigBc6Entry>,
+    #[cfg(feature = "zig-texture")]
+    zig_bc7: Vec<ZigBc7Entry>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -221,7 +229,7 @@ impl Tables {
         let bc3 = plain(8, 32);
         let bc4 = plain(2, 16);
         let bc5 = plain(4, 32);
-        let bc6 = (0..DICTIONARY)
+        let bc6: Vec<(Bc6Ep, Bc6Ix)> = (0..DICTIONARY)
             .map(|_| {
                 // The endpoint entry's mode byte plays no part in decoding.
                 r.u8();
@@ -239,7 +247,7 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
-        let bc7 = (0..DICTIONARY)
+        let bc7: Vec<(Bc7Ep, Bc7Ix)> = (0..DICTIONARY)
             .map(|_| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
@@ -273,6 +281,10 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        #[cfg(feature = "zig-texture")]
+        let zig_bc6 = bc6.iter().map(|&(ep, ix)| ZigBc6Entry { ep, ix }).collect();
+        #[cfg(feature = "zig-texture")]
+        let zig_bc7 = bc7.iter().map(|&(ep, ix)| ZigBc7Entry { ep, ix }).collect();
         Ok(Tables {
             freq,
             start,
@@ -291,6 +303,10 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            #[cfg(feature = "zig-texture")]
+            zig_bc6,
+            #[cfg(feature = "zig-texture")]
+            zig_bc7,
         })
     }
 }
@@ -349,7 +365,11 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         return Ok(());
     }
     #[cfg(feature = "zig-texture")]
-    if bc == 6 && zig_bc6(&records, dst, &tables.bc6) {
+    if bc == 6 && zig_bc6(&records, dst, tables) {
+        return Ok(());
+    }
+    #[cfg(feature = "zig-texture")]
+    if bc == 7 && zig_bc7(&records, dst, tables) {
         return Ok(());
     }
     let records = records.chunks_exact(stride);
@@ -384,6 +404,24 @@ fn zig_lanes(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], r
 
 #[cfg(feature = "zig-texture")]
 #[repr(C)]
+struct ZigBc7Entry { ep: Bc7Ep, ix: Bc7Ix }
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigBc7Anchors { two: *const [u8; 64], three_a: *const [u8; 64], three_b: *const [u8; 64] }
+
+#[cfg(feature = "zig-texture")]
+fn zig_bc7(records: &[u8], out: &mut [u8], tables: &Tables) -> bool {
+    // Tuples have no stable C layout; use the cached C-layout copy.
+    let entries = &tables.zig_bc7;
+    let anchors = ZigBc7Anchors { two: &ANCHOR2, three_a: &ANCHOR3A, three_b: &ANCHOR3B };
+    // Buffers and table pointers are valid for the duration of this call.
+    unsafe { larp_zig_bcpack_bc7(records.as_ptr(), records.len(), out.as_mut_ptr(), out.len(),
+        entries.as_ptr(), entries.len(), &tables.ctrl7, &anchors) != 0 }
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
 struct ZigBc6Entry { ep: Bc6Ep, ix: Bc6Ix }
 
 #[cfg(feature = "zig-texture")]
@@ -391,9 +429,9 @@ struct ZigBc6Entry { ep: Bc6Ep, ix: Bc6Ix }
 struct ZigBc6Runs { ptr: *const Run, len: usize }
 
 #[cfg(feature = "zig-texture")]
-fn zig_bc6(records: &[u8], out: &mut [u8], dictionary: &[(Bc6Ep, Bc6Ix)]) -> bool {
-    // Rust tuples have no stable C layout: copy into explicitly C-layout entries.
-    let entries: Vec<ZigBc6Entry> = dictionary.iter().map(|&(ep, ix)| ZigBc6Entry { ep, ix }).collect();
+fn zig_bc6(records: &[u8], out: &mut [u8], tables: &Tables) -> bool {
+    // Tuples have no stable C layout; use the cached C-layout copy.
+    let entries = &tables.zig_bc6;
     let layouts: [ZigBc6Runs; 15] = std::array::from_fn(|i| ZigBc6Runs {
         ptr: BC6_LAYOUT[i].as_ptr(), len: BC6_LAYOUT[i].len(),
     });
@@ -404,6 +442,9 @@ fn zig_bc6(records: &[u8], out: &mut [u8], dictionary: &[(Bc6Ep, Bc6Ix)]) -> boo
 
 #[cfg(feature = "zig-texture")]
 unsafe extern "C" {
+    fn larp_zig_bcpack_bc7(records: *const u8, records_len: usize, out: *mut u8, out_len: usize,
+        dictionary: *const ZigBc7Entry, dictionary_len: usize, controls: *const [u16; 512],
+        anchors: *const ZigBc7Anchors) -> u8;
     fn larp_zig_bcpack_bc6(records: *const u8, records_len: usize, out: *mut u8, out_len: usize,
         dictionary: *const ZigBc6Entry, dictionary_len: usize, layouts: *const [ZigBc6Runs; 15],
         anchors: *const [u8; 64]) -> u8;
@@ -1678,7 +1719,7 @@ mod tests {
                     let mut expected = vec![0; blocks * 16];
                     let mut actual = vec![0; blocks * 16];
                     bc6(records.chunks_exact(32), expected.chunks_exact_mut(16), &t.bc6).unwrap();
-                    assert!(zig_bc6(&records, &mut actual, &t.bc6));
+                    assert!(zig_bc6(&records, &mut actual, &t));
                     assert_eq!(actual, expected, "BC6 mode {mode}, {blocks} blocks");
                 }
             }
@@ -1702,7 +1743,58 @@ mod tests {
             assert_eq!(actual, expected, "{blocks} blocks");
             let mut invalid = all;
             invalid[30] = 14;
-            assert!(!zig_bc6(&invalid, &mut actual, &t.bc6));
+            assert!(!zig_bc6(&invalid, &mut actual, &t));
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_bc7_matches_original_for_every_control_and_history() {
+        let mut rng = Rng(0x1324_5678_9abc_def0);
+        for t in [Tables::parse(&tables()).unwrap(), Tables::parse_with(BUILTIN, false).unwrap(), Tables::parse_with(BUILTIN, true).unwrap()] {
+            let controls: Vec<usize> = t.ctrl7.iter().enumerate().filter_map(|(i, &c)| (c != 0).then_some(i)).collect();
+            for &control in &controls {
+                let mut record: Vec<u8> = (0..32).map(|_| rng.next() as u8).collect();
+                record[30] = (control & 31) as u8;
+                record[31] = (control >> 5) as u8;
+                let mut expected = [0; 16];
+                let mut actual = [0; 16];
+                bc7(record.chunks_exact(32), expected.chunks_exact_mut(16), &t).unwrap();
+                assert!(zig_bc7(&record, &mut actual, &t), "control {control}");
+                assert_eq!(actual, expected, "control {control}");
+            }
+            for blocks in [1, 2, 17, 255, 256, 257, 1000] {
+                let mut records: Vec<u8> = (0..blocks * 32).map(|_| rng.next() as u8).collect();
+                for rec in records.chunks_exact_mut(32) {
+                    let control = controls[rng.below(controls.len() as u64) as usize];
+                    rec[30] = (control & 31) as u8;
+                    rec[31] = (control >> 5) as u8;
+                }
+                let mut expected = vec![0; blocks * 16];
+                let mut actual = vec![0; blocks * 16];
+                bc7(records.chunks_exact(32), expected.chunks_exact_mut(16), &t).unwrap();
+                assert!(zig_bc7(&records, &mut actual, &t));
+                assert_eq!(actual, expected, "BC7, {blocks} blocks");
+            }
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_bc7_matches_compressed_stream_and_rejects_unused_control() {
+        let t = Tables::parse(&tables()).unwrap();
+        let (_, widths, per) = LAYOUTS.iter().find(|(bc, _, _)| *bc == 7).copied().unwrap();
+        for blocks in [1, 17, 257] {
+            let records = random_records(widths, per, blocks, true);
+            let src = stream(&t, widths, per, &records);
+            let mut expected = vec![0; blocks * 16];
+            bc7(records.concat().chunks_exact(32), expected.chunks_exact_mut(16), &t).unwrap();
+            let mut actual = vec![0; blocks * 16];
+            decode(7, &src, &mut actual, &t).unwrap();
+            assert_eq!(actual, expected);
+            let mut invalid = records.concat();
+            invalid[30] = 1;
+            assert!(!zig_bc7(&invalid, &mut actual, &t));
         }
     }
 
