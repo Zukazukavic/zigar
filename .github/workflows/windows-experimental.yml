@@ -92,6 +92,10 @@ jobs:
               throw "CLI mismatch: $argsForCase"
             }
           }
+          # The final parity case intentionally exits nonzero. PowerShell's
+          # Actions wrapper propagates LASTEXITCODE even after a successful
+          # comparison, so clear it only after all cases have matched.
+          $global:LASTEXITCODE = 0
 
       - name: Assemble package using the upstream release
         shell: pwsh
