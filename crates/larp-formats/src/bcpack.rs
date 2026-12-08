@@ -2034,7 +2034,10 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn bcpack_avx2_speedup() {
-        assert!(std::is_x86_feature_detected!("avx2"));
+        if !std::is_x86_feature_detected!("avx2") {
+            eprintln!("AVX2 unavailable: BCPack benchmark skipped");
+            return;
+        }
         let mut rng = Rng(0x1234_5678_9abc_def1);
         let shipped = Tables::builtin().unwrap();
         let uniform = Tables::parse(&tables()).unwrap();
@@ -2065,6 +2068,14 @@ mod tests {
                 let fast = time(&mut |o| {
                     avx2::lanes(t, widths, per, blocks, std::hint::black_box(&src), o).unwrap()
                 });
+                #[cfg(feature = "zig-texture")]
+                {
+                    let zig = time(&mut |o| {
+                        assert!(zig_lanes(t, widths, per, blocks, std::hint::black_box(&src), o));
+                    });
+                    println!("BC{bc} {name}: Zig scalar {:.1} ns/block, Rust AVX2 {:.1} ns/block",
+                        zig * 1e9 / blocks as f64, fast * 1e9 / blocks as f64);
+                }
                 all_scalar += scalar;
                 all_avx2 += fast;
                 println!(
