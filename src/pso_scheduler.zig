@@ -1,0 +1,1296 @@
+//! Experimental bounded scheduler primitives, independent of DX12.
+//!
+//! The task state, queues and worker pool are not integrated with the PSO
+//! runtime. Deferred work retry, GPU result publication and resource ownership
+//! remain responsibilities of the caller. Accepted entries transfer one
+//! opaque nonzero token; rejection leaves ownership with the caller. Producers
+//! and consumers must be quiescent before pool memory is destroyed.
+//!
+//! The sequence counters disambiguate full/empty slots across wraparound.
+//! A thread paused after reserving a slot can delay other threads at that
+//! slot; this is not a wait-free queue and should not be advertised as a
+//! formally lock-free scheduler without a stronger progress proof.
+const std = @import("std");
+
+pub const Entry = struct {
+    token: usize,
+    epoch: usize,
+};
+
+pub fn Ring(comptime capacity: usize) type {
+    if (capacity < 2 or !std.math.isPowerOfTwo(capacity))
+        @compileError("capacity must be a power of two and at least two");
+    if (capacity > std.math.maxInt(isize) / 2)
+        @compileError("capacity must be below half the sequence space");
+    return struct {
+        const Self = @This();
+        const Atomic = std.atomic.Value(usize);
+        const Slot = struct {
+            sequence: Atomic,
+            entry: Entry,
+        };
+
+        // One cache line per slot: no false sharing between token publishers.
+        slots: [capacity]struct { value: Slot align(64) },
+        enqueue_pos: Atomic align(64),
+        dequeue_pos: Atomic align(64),
+
+        pub fn init(self: *Self) void {
+            for (&self.slots, 0..) |*slot, i| {
+                slot.value.sequence = Atomic.init(i);
+                slot.value.entry = .{ .token = 0, .epoch = 0 };
+            }
+            self.enqueue_pos = Atomic.init(0);
+            self.dequeue_pos = Atomic.init(0);
+        }
+
+        /// Returns false on saturation. Zero is reserved as an invalid token.
+        pub fn push(self: *Self, token: usize) bool {
+            return self.pushEntry(.{ .token = token, .epoch = 0 });
+        }
+
+        pub fn pushEntry(self: *Self, entry: Entry) bool {
+            if (entry.token == 0) return false;
+            var pos = self.enqueue_pos.load(.monotonic);
+            while (true) {
+                const slot = &self.slots[pos & (capacity - 1)].value;
+                const seq = slot.sequence.load(.acquire);
+                const diff: isize = @bitCast(seq -% pos);
+                if (diff == 0) {
+                    if (@cmpxchgStrong(usize, &self.enqueue_pos.raw, pos, pos +% 1, .monotonic, .monotonic)) |actual| {
+                        pos = actual;
+                    } else {
+                        slot.entry = entry;
+                        slot.sequence.store(pos +% 1, .release);
+                        return true;
+                    }
+                } else if (diff < 0) {
+                    return false;
+                } else {
+                    pos = self.enqueue_pos.load(.monotonic);
+                }
+            }
+        }
+
+        /// Returns null when the next slot is not published yet or the queue
+        /// is empty; callers that park must use a separate wakeup protocol.
+        pub fn pop(self: *Self) ?usize {
+            return if (self.popEntry()) |entry| entry.token else null;
+        }
+
+        pub fn popEntry(self: *Self) ?Entry {
+            var pos = self.dequeue_pos.load(.monotonic);
+            while (true) {
+                const slot = &self.slots[pos & (capacity - 1)].value;
+                const seq = slot.sequence.load(.acquire);
+                const diff: isize = @bitCast(seq -% (pos +% 1));
+                if (diff == 0) {
+                    if (@cmpxchgStrong(usize, &self.dequeue_pos.raw, pos, pos +% 1, .monotonic, .monotonic)) |actual| {
+                        pos = actual;
+                    } else {
+                        const entry = slot.entry;
+                        slot.sequence.store(pos +% capacity, .release);
+                        return entry;
+                    }
+                } else if (diff < 0) {
+                    return null;
+                } else {
+                    pos = self.dequeue_pos.load(.monotonic);
+                }
+            }
+        }
+
+        /// Release all tokens still owned by the queue. Only safe after all
+        /// producers and consumers have stopped; every token is released once.
+        pub fn drain(self: *Self, context: *anyopaque, release: *const fn (*anyopaque, usize) void) void {
+            while (self.pop()) |token| release(context, token);
+        }
+    };
+}
+
+test "bounded queue preserves FIFO, rejects full without taking ownership, and wraps" {
+    const Q = Ring(4);
+    var q: Q = undefined;
+    q.init();
+    try std.testing.expect(!q.push(0));
+    for (1..5) |i| try std.testing.expect(q.push(i));
+    try std.testing.expect(!q.push(5));
+    try std.testing.expectEqual(@as(?usize, 1), q.pop());
+    try std.testing.expect(q.push(5));
+    for (2..6) |i| try std.testing.expectEqual(@as(?usize, i), q.pop());
+    try std.testing.expectEqual(@as(?usize, null), q.pop());
+    for (0..1000) |i| {
+        try std.testing.expect(q.push(i + 1));
+        try std.testing.expectEqual(@as(?usize, i + 1), q.pop());
+    }
+    try std.testing.expectEqual(@as(usize, 64), @alignOf(@TypeOf(q.slots[0])));
+}
+
+test "sequence counters cross usize wrap without confusing full and empty" {
+    var q: Ring(4) = undefined;
+    q.init();
+    const base = std.math.maxInt(usize) - 1;
+    q.enqueue_pos.store(base, .monotonic);
+    q.dequeue_pos.store(base, .monotonic);
+    for (0..4) |i| {
+        const pos = base +% i;
+        q.slots[pos & 3].value.sequence.store(pos, .monotonic);
+    }
+    for (1..5) |i| try std.testing.expect(q.push(i));
+    try std.testing.expect(!q.push(5));
+    for (1..5) |i| try std.testing.expectEqual(@as(?usize, i), q.pop());
+    try std.testing.expect(q.pop() == null);
+    try std.testing.expect(q.push(5));
+    try std.testing.expectEqual(@as(?usize, 5), q.pop());
+}
+
+test "drain releases exactly the queued tokens" {
+    const Release = struct {
+        fn call(ctx: *anyopaque, token: usize) void {
+            const sum: *usize = @ptrCast(@alignCast(ctx));
+            sum.* += token;
+        }
+    };
+    var q: Ring(4) = undefined;
+    q.init();
+    try std.testing.expect(q.push(1));
+    try std.testing.expect(q.push(2));
+    try std.testing.expectEqual(@as(?usize, 1), q.pop());
+    try std.testing.expect(q.push(4));
+    var sum: usize = 0;
+    q.drain(&sum, Release.call);
+    try std.testing.expectEqual(@as(usize, 6), sum);
+    try std.testing.expect(q.pop() == null);
+}
+
+test "MPMC producers and consumers transfer every token exactly once" {
+    const Q = Ring(256);
+    const producers = 4;
+    const consumers = 4;
+    const each = 5000;
+    const total = producers * each;
+    const State = struct {
+        q: Q,
+        seen: [total]std.atomic.Value(u8),
+        consumed: std.atomic.Value(usize),
+        duplicates: std.atomic.Value(usize),
+    };
+    const Jobs = struct {
+        fn produce(s: *State, id: usize) void {
+            for (0..each) |i| {
+                const token = id * each + i + 1;
+                while (!s.q.push(token)) std.atomic.spinLoopHint();
+            }
+        }
+        fn consume(s: *State) void {
+            while (s.consumed.load(.acquire) < total) {
+                if (s.q.pop()) |token| {
+                    if (s.seen[token - 1].fetchAdd(1, .monotonic) != 0)
+                        _ = s.duplicates.fetchAdd(1, .monotonic);
+                    _ = s.consumed.fetchAdd(1, .release);
+                } else std.atomic.spinLoopHint();
+            }
+        }
+    };
+    const s = try std.testing.allocator.create(State);
+    defer std.testing.allocator.destroy(s);
+    s.q.init();
+    for (&s.seen) |*v| v.* = std.atomic.Value(u8).init(0);
+    s.consumed = std.atomic.Value(usize).init(0);
+    s.duplicates = std.atomic.Value(usize).init(0);
+    var readers: [consumers]std.Thread = undefined;
+    for (&readers) |*thread| thread.* = try std.Thread.spawn(.{}, Jobs.consume, .{s});
+    var writers: [producers]std.Thread = undefined;
+    for (&writers, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, Jobs.produce, .{ s, i });
+    for (writers) |thread| thread.join();
+    for (readers) |thread| thread.join();
+    try std.testing.expectEqual(@as(usize, total), s.consumed.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), s.duplicates.load(.monotonic));
+    for (&s.seen) |*v| try std.testing.expectEqual(@as(u8, 1), v.load(.monotonic));
+    try std.testing.expect(s.q.pop() == null);
+}
+
+/// Atomic lifecycle for a single pipeline. The sequence is part of every
+/// observation, so old queue entries cannot claim a later warmup generation.
+/// The caller retains the object until every entry referring to it is drained.
+/// Ready describes scheduler completion, not publication of a driver object:
+/// production code must separately publish the result and signal waiters.
+pub const TaskState = struct {
+    const Atomic = std.atomic.Value(usize);
+    const Tag = enum(u3) { idle, warm_queued, requested, compiling_warm, compiling_requested, ready, failed };
+    const shift = 3;
+    const max_epoch = std.math.maxInt(usize) >> shift;
+    state: Atomic = Atomic.init(0),
+
+    pub const RequestKind = enum { enqueue, promoted, compiling, already_requested, ready, failed, exhausted };
+    pub const Request = struct { kind: RequestKind, epoch: usize };
+    pub const Completion = enum { discard, retain, stale };
+
+    fn pack(epoch: usize, tag: Tag) usize {
+        return (epoch << shift) | @intFromEnum(tag);
+    }
+    fn epochOf(v: usize) usize {
+        return v >> shift;
+    }
+    fn tagOf(v: usize) Tag {
+        return @enumFromInt(v & 7);
+    }
+
+    /// Returns a generation owned by the caller, or null when already queued,
+    /// in flight, completed, or when the generation counter is exhausted.
+    pub fn warm(self: *TaskState) ?usize {
+        var old = self.state.load(.acquire);
+        while (tagOf(old) == .idle) {
+            const epoch = epochOf(old);
+            if (epoch == max_epoch) return null;
+            const next = pack(epoch + 1, .warm_queued);
+            if (@cmpxchgStrong(usize, &self.state.raw, old, next, .acq_rel, .acquire)) |seen| {
+                old = seen;
+            } else return epoch + 1;
+        }
+        return null;
+    }
+
+    /// Roll back a warm queue reservation after saturation. If a requester
+    /// already promoted it, this must not undo that request.
+    pub fn cancelWarmQueued(self: *TaskState, epoch: usize) bool {
+        return @cmpxchgStrong(usize, &self.state.raw, pack(epoch, .warm_queued), pack(epoch, .idle), .acq_rel, .acquire) == null;
+    }
+
+    /// Publish a request even if a warmup compile is already running. If a
+    /// warmup was discarded first, a fresh epoch is requested instead.
+    pub fn request(self: *TaskState) Request {
+        var old = self.state.load(.acquire);
+        while (true) {
+            const epoch = epochOf(old);
+            const tag = tagOf(old);
+            const next: usize, const kind: RequestKind = switch (tag) {
+                .idle => if (epoch == max_epoch) return .{ .kind = .exhausted, .epoch = epoch } else .{ pack(epoch + 1, .requested), .enqueue },
+                .warm_queued => .{ pack(epoch, .requested), .promoted },
+                .compiling_warm => .{ pack(epoch, .compiling_requested), .compiling },
+                .requested, .compiling_requested => return .{ .kind = .already_requested, .epoch = epoch },
+                .ready => return .{ .kind = .ready, .epoch = epoch },
+                .failed => return .{ .kind = .failed, .epoch = epoch },
+            };
+            if (@cmpxchgStrong(usize, &self.state.raw, old, next, .acq_rel, .acquire)) |seen| {
+                old = seen;
+            } else return .{ .kind = kind, .epoch = epochOf(next) };
+        }
+    }
+
+    /// Claim an entry only for its original generation and priority.
+    pub fn claim(self: *TaskState, epoch: usize, requested: bool) bool {
+        const from: Tag = if (requested) .requested else .warm_queued;
+        const to: Tag = if (requested) .compiling_requested else .compiling_warm;
+        return @cmpxchgStrong(usize, &self.state.raw, pack(epoch, from), pack(epoch, to), .acq_rel, .acquire) == null;
+    }
+
+    /// A completed warmup can be discarded only if no requester won the CAS.
+    /// Failure, compute work, or explicitly retained warmup must pass false.
+    pub fn finish(self: *TaskState, epoch: usize, may_discard: bool, success: bool) Completion {
+        var old = self.state.load(.acquire);
+        while (epochOf(old) == epoch) {
+            const tag = tagOf(old);
+            const discard = tag == .compiling_warm and may_discard and success;
+            if (tag != .compiling_warm and tag != .compiling_requested) return .stale;
+            const next = pack(epoch, if (discard) .idle else if (success) .ready else .failed);
+            if (@cmpxchgStrong(usize, &self.state.raw, old, next, .acq_rel, .acquire)) |seen| {
+                old = seen;
+            } else return if (discard) .discard else .retain;
+        }
+        return .stale;
+    }
+};
+
+/// Fixed bump-node pool. Bumps use a LIFO hazard-protected stack; FIFO
+/// requested work uses a separate sequence-tagged MPMC ring. This structure
+/// is still experimental and is not linked to the production scheduler.
+pub fn BumpBuffer(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        const Stack = HazardStack(32);
+        const words = (capacity + 63) / 64;
+        slots: [capacity]Stack.Node,
+        free_bits: [words]std.atomic.Value(u64),
+        stack: Stack,
+
+        pub fn init(self: *Self) void {
+            self.stack = .{};
+            for (&self.slots) |*node| node.* = .{};
+            for (&self.free_bits, 0..) |*word, i| {
+                const remaining = capacity - i * 64;
+                const mask: u64 = if (remaining >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(remaining)) - 1;
+                word.* = std.atomic.Value(u64).init(mask);
+            }
+        }
+
+        /// Reserve one slot with CAS; no FIFO free-list can strand a returned
+        /// slot behind a consumer preempted while freeing an earlier position.
+        fn reserveSlot(self: *Self) ?usize {
+            for (&self.free_bits, 0..) |*word, i| {
+                var bits = word.load(.acquire);
+                while (bits != 0) {
+                    const bit = @as(u64, 1) << @intCast(@ctz(bits));
+                    if (word.cmpxchgStrong(bits, bits & ~bit, .acq_rel, .acquire)) |observed| {
+                        bits = observed;
+                    } else return i * 64 + @as(usize, @ctz(bit));
+                }
+            }
+            return null;
+        }
+
+        fn returnSlot(ptr: *anyopaque, node: *Stack.Node, _: Entry) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const offset = @intFromPtr(node) - @intFromPtr(&self.slots[0]);
+            const index = offset / @sizeOf(Stack.Node);
+            if (index >= capacity or offset % @sizeOf(Stack.Node) != 0) unreachable;
+            const bit = @as(u64, 1) << @intCast(index % 64);
+            const old = self.free_bits[index / 64].fetchOr(bit, .release);
+            if (old & bit != 0) unreachable;
+        }
+
+        fn collect(self: *Self) void {
+            _ = self.stack.collect(self, returnSlot);
+        }
+
+        pub fn push(self: *Self, entry: Entry) bool {
+            if (entry.token == 0) return false;
+            self.collect();
+            const slot = self.reserveSlot() orelse return false;
+            if (!self.stack.push(&self.slots[slot], entry)) unreachable;
+            return true;
+        }
+
+        pub fn pop(self: *Self, consumer: usize) ?Entry {
+            self.collect();
+            const node = self.stack.pop(consumer) orelse {
+                // Another consumer may just have cleared its hazard.
+                self.collect();
+                return null;
+            };
+            const entry = node.entry;
+            if (!self.stack.retire(node)) unreachable;
+            self.collect();
+            return entry;
+        }
+    };
+}
+
+/// Requested FIFO and priority bump stack share the same priority tier, with
+/// bumps inspected first. Warmups have a separate MPMC ring. If either bounded
+/// structure is full the caller retains its token and must arrange retry.
+pub fn PriorityQueues(comptime high_capacity: usize, comptime warm_capacity: usize) type {
+    return struct {
+        const Self = @This();
+        pub const Admission = enum { accepted, queue_full, defer_requested };
+        pub const Work = struct { token: usize, epoch: usize, requested: bool };
+        high: Ring(high_capacity),
+        bumps: BumpBuffer(high_capacity),
+        low: Ring(warm_capacity),
+
+        pub fn init(self: *Self) void {
+            self.high.init();
+            self.bumps.init();
+            self.low.init();
+        }
+        pub fn enqueueWarm(self: *Self, token: usize, epoch: usize) Admission {
+            return if (self.low.pushEntry(.{ .token = token, .epoch = epoch })) .accepted else .queue_full;
+        }
+        pub fn enqueueRequested(self: *Self, token: usize, epoch: usize) Admission {
+            return if (self.high.pushEntry(.{ .token = token, .epoch = epoch })) .accepted else .defer_requested;
+        }
+        pub fn bumpRequested(self: *Self, token: usize, epoch: usize) Admission {
+            return if (self.bumps.push(.{ .token = token, .epoch = epoch })) .accepted else .defer_requested;
+        }
+        /// Slot 0 is reserved for single-threaded callers. Parallel workers
+        /// must use popSlot with their unique slot indices.
+        pub fn pop(self: *Self) ?Work {
+            return self.popSlot(0);
+        }
+        pub fn popSlot(self: *Self, consumer: usize) ?Work {
+            if (self.bumps.pop(consumer)) |entry| return .{ .token = entry.token, .epoch = entry.epoch, .requested = true };
+            if (self.high.popEntry()) |entry| return .{ .token = entry.token, .epoch = entry.epoch, .requested = true };
+            if (self.low.popEntry()) |entry| return .{ .token = entry.token, .epoch = entry.epoch, .requested = false };
+            return null;
+        }
+        /// Requires quiescence: slot 0 is not in use by another consumer.
+        pub fn drain(self: *Self, context: *anyopaque, release: *const fn (*anyopaque, usize) void) void {
+            while (self.pop()) |entry| release(context, entry.token);
+        }
+    };
+}
+
+test "priority queue saturation leaves rejected tokens with caller" {
+    const Q = PriorityQueues(2, 2);
+    var q: Q = undefined;
+    q.init();
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueWarm(1, 10));
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueWarm(2, 10));
+    try std.testing.expectEqual(Q.Admission.queue_full, q.enqueueWarm(3, 10));
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueRequested(4, 20));
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueRequested(5, 20));
+    try std.testing.expectEqual(Q.Admission.defer_requested, q.enqueueRequested(6, 20));
+    try std.testing.expectEqualDeep(Q.Work{ .token = 4, .epoch = 20, .requested = true }, q.pop().?);
+    try std.testing.expectEqualDeep(Q.Work{ .token = 5, .epoch = 20, .requested = true }, q.pop().?);
+    try std.testing.expectEqualDeep(Q.Work{ .token = 1, .epoch = 10, .requested = false }, q.pop().?);
+    try std.testing.expectEqualDeep(Q.Work{ .token = 2, .epoch = 10, .requested = false }, q.pop().?);
+    try std.testing.expect(q.pop() == null);
+}
+
+test "stale warm entries cannot claim a new generation" {
+    var state: TaskState = .{};
+    const first = state.warm().?;
+    try std.testing.expect(state.cancelWarmQueued(first));
+    const second = state.warm().?;
+    try std.testing.expect(second > first);
+    try std.testing.expect(!state.claim(first, false));
+    const req = state.request();
+    try std.testing.expectEqual(TaskState.RequestKind.promoted, req.kind);
+    try std.testing.expect(!state.cancelWarmQueued(second));
+    try std.testing.expect(!state.claim(second, false));
+    try std.testing.expect(state.claim(second, true));
+    try std.testing.expectEqual(TaskState.Completion.retain, state.finish(second, true, true));
+    try std.testing.expectEqual(TaskState.RequestKind.ready, state.request().kind);
+}
+
+test "request during warm compilation prevents discard" {
+    var state: TaskState = .{};
+    const generation = state.warm().?;
+    try std.testing.expect(state.claim(generation, false));
+    try std.testing.expectEqual(TaskState.RequestKind.compiling, state.request().kind);
+    try std.testing.expectEqual(TaskState.Completion.retain, state.finish(generation, true, true));
+    try std.testing.expectEqual(TaskState.RequestKind.ready, state.request().kind);
+}
+
+test "racing warm completion and request either retains or queues a new generation" {
+    const Race = struct {
+        state: TaskState = .{},
+        start: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        completion: TaskState.Completion = .stale,
+        request: TaskState.Request = .{ .kind = .exhausted, .epoch = 0 },
+        fn complete(r: *@This(), epoch: usize) void {
+            while (!r.start.load(.acquire)) std.atomic.spinLoopHint();
+            r.completion = r.state.finish(epoch, true, true);
+        }
+        fn ask(r: *@This()) void {
+            while (!r.start.load(.acquire)) std.atomic.spinLoopHint();
+            r.request = r.state.request();
+        }
+    };
+    for (0..500) |_| {
+        var r: Race = .{};
+        const generation = r.state.warm().?;
+        try std.testing.expect(r.state.claim(generation, false));
+        const worker = try std.Thread.spawn(.{}, Race.complete, .{ &r, generation });
+        const requester = try std.Thread.spawn(.{}, Race.ask, .{&r});
+        r.start.store(true, .release);
+        worker.join();
+        requester.join();
+        if (r.completion == .discard) {
+            try std.testing.expectEqual(TaskState.RequestKind.enqueue, r.request.kind);
+            try std.testing.expect(r.request.epoch > generation);
+            try std.testing.expect(r.state.claim(r.request.epoch, true));
+        } else {
+            try std.testing.expectEqual(TaskState.Completion.retain, r.completion);
+            try std.testing.expect(r.request.kind == .compiling or r.request.kind == .ready);
+        }
+    }
+}
+
+test "racing promotion and warm queue cancellation preserves the request" {
+    const Race = struct {
+        state: TaskState = .{},
+        start: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        cancelled: bool = false,
+        requested: TaskState.Request = .{ .kind = .exhausted, .epoch = 0 },
+        fn cancel(r: *@This(), generation: usize) void {
+            while (!r.start.load(.acquire)) std.atomic.spinLoopHint();
+            r.cancelled = r.state.cancelWarmQueued(generation);
+        }
+        fn ask(r: *@This()) void {
+            while (!r.start.load(.acquire)) std.atomic.spinLoopHint();
+            r.requested = r.state.request();
+        }
+    };
+    for (0..500) |_| {
+        var r: Race = .{};
+        const generation = r.state.warm().?;
+        const producer = try std.Thread.spawn(.{}, Race.cancel, .{ &r, generation });
+        const requester = try std.Thread.spawn(.{}, Race.ask, .{&r});
+        r.start.store(true, .release);
+        producer.join();
+        requester.join();
+        if (r.cancelled) {
+            try std.testing.expectEqual(TaskState.RequestKind.enqueue, r.requested.kind);
+            try std.testing.expect(r.requested.epoch > generation);
+        } else {
+            try std.testing.expectEqual(TaskState.RequestKind.promoted, r.requested.kind);
+            try std.testing.expectEqual(generation, r.requested.epoch);
+        }
+        try std.testing.expect(r.state.claim(r.requested.epoch, true));
+    }
+}
+
+test "accepted, cancelled, stale, deferred, and drained tokens are each released once" {
+    // These are fake ownership tokens; this test does not claim to exercise
+    // Arc, COM, or GPU-resource lifetimes.
+    const Counts = struct {
+        acquired: usize = 0,
+        released: usize = 0,
+        seen: [9]bool = [_]bool{false} ** 9,
+        fn acquire(c: *@This(), token: usize) usize {
+            c.acquired += 1;
+            return token;
+        }
+        fn release(ctx: *anyopaque, token: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(token < c.seen.len and !c.seen[token]);
+            c.seen[token] = true;
+            c.released += 1;
+        }
+    };
+    const Q = PriorityQueues(2, 2);
+    var q: Q = undefined;
+    q.init();
+    var state: TaskState = .{};
+    var counts: Counts = .{};
+    const epoch = state.warm().?;
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueWarm(counts.acquire(1), epoch));
+    const request = state.request();
+    try std.testing.expectEqual(TaskState.RequestKind.promoted, request.kind);
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueRequested(counts.acquire(2), epoch));
+    const hi = q.pop().?;
+    try std.testing.expect(state.claim(hi.epoch, hi.requested));
+    try std.testing.expectEqual(TaskState.Completion.retain, state.finish(hi.epoch, true, true));
+    Counts.release(&counts, hi.token);
+    const stale = q.pop().?;
+    try std.testing.expect(!state.claim(stale.epoch, stale.requested));
+    Counts.release(&counts, stale.token);
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueWarm(counts.acquire(3), 2));
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueWarm(counts.acquire(4), 2));
+    const rejected = counts.acquire(5);
+    try std.testing.expectEqual(Q.Admission.queue_full, q.enqueueWarm(rejected, 2));
+    Counts.release(&counts, rejected);
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueRequested(counts.acquire(6), 3));
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueRequested(counts.acquire(7), 3));
+    const deferred_token = counts.acquire(8);
+    try std.testing.expectEqual(Q.Admission.defer_requested, q.enqueueRequested(deferred_token, 3));
+    Counts.release(&counts, deferred_token);
+    q.drain(&counts, Counts.release);
+    try std.testing.expectEqual(@as(usize, 8), counts.acquired);
+    try std.testing.expectEqual(counts.acquired, counts.released);
+    for (counts.seen[1..]) |released| try std.testing.expect(released);
+}
+
+test "requested enqueue is FIFO but bump goes to the front" {
+    const Q = PriorityQueues(8, 4);
+    var q: Q = undefined;
+    q.init();
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueWarm(1, 1));
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueRequested(2, 1));
+    try std.testing.expectEqual(Q.Admission.accepted, q.enqueueRequested(3, 1));
+    try std.testing.expectEqual(Q.Admission.accepted, q.bumpRequested(4, 1));
+    try std.testing.expectEqual(Q.Admission.accepted, q.bumpRequested(5, 1));
+    for ([_]usize{ 5, 4, 2, 3, 1 }) |token| {
+        try std.testing.expectEqual(token, q.pop().?.token);
+    }
+    try std.testing.expect(q.pop() == null);
+}
+
+/// A bounded-queue worker pool with futex-based parking. All caller
+/// owned tokens remain caller owned on rejection, including shutdown or full
+/// queues. The callback owns each accepted token, including stale entries.
+/// This is not yet connected to PSO result publication or Rust Arc lifetimes.
+pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usize, comptime warm_capacity: usize) type {
+    if (worker_count == 0) @compileError("at least one worker is required");
+    return struct {
+        const Self = @This();
+        pub const Queues = PriorityQueues(requested_capacity, warm_capacity);
+        pub const Work = Queues.Work;
+        pub const Submit = enum { accepted, warm_full, defer_requested, stopped, not_started };
+        pub const Priority = enum { warm, requested, bump };
+        pub const Process = *const fn (*anyopaque, Work) void;
+        queues: Queues,
+        // A futex epoch prevents missed wakeups without a pool-wide queue
+        // mutex. Timed waits also bound the 32-bit epoch wraparound case.
+        event: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        sleepers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        publishers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        started: usize = 0,
+        threads: [worker_count]std.Thread = undefined,
+        context: *anyopaque,
+        process: Process,
+
+        /// The pool must stay at a stable address until stop() returns.
+        pub fn init(self: *Self, context: *anyopaque, process: Process) void {
+            self.* = .{ .queues = undefined, .context = context, .process = process };
+            self.queues.init();
+        }
+
+        /// Start exactly once. If any spawn fails, stop and join all workers
+        /// already started, then report the failure.
+        pub fn start(self: *Self) !void {
+            return self.startCount(worker_count);
+        }
+
+        pub fn startCount(self: *Self, count: usize) !void {
+            if (count == 0 or count > worker_count) return error.InvalidWorkerCount;
+            std.debug.assert(self.started == 0 and !self.stopping.load(.seq_cst));
+            while (self.started < count) {
+                const thread = std.Thread.spawn(.{}, worker, .{ self, self.started }) catch |err| {
+                    self.stop();
+                    return err;
+                };
+                self.threads[self.started] = thread;
+                self.started += 1;
+            }
+            self.running.store(true, .seq_cst);
+        }
+
+        fn notify(self: *Self, all: bool) void {
+            _ = self.event.fetchAdd(1, .seq_cst);
+            if (self.sleepers.load(.seq_cst) != 0) {
+                std.Thread.Futex.wake(&self.event, if (all) std.math.maxInt(u32) else 1);
+            }
+        }
+
+        /// The queue owns a token only after accepted. Publishers are tracked
+        /// across shutdown so a worker cannot exit ahead of an in-flight push.
+        pub fn submit(self: *Self, token: usize, epoch: usize, priority: Priority) Submit {
+            if (self.stopping.load(.seq_cst)) return .stopped;
+            if (!self.running.load(.seq_cst)) return .not_started;
+            _ = self.publishers.fetchAdd(1, .seq_cst);
+            defer {
+                const previous = self.publishers.fetchSub(1, .seq_cst);
+                if (previous == 1 and self.stopping.load(.seq_cst)) self.notify(true);
+            }
+            if (self.stopping.load(.seq_cst)) return .stopped;
+            const result = switch (priority) {
+                .warm => self.queues.enqueueWarm(token, epoch),
+                .requested => self.queues.enqueueRequested(token, epoch),
+                .bump => self.queues.bumpRequested(token, epoch),
+            };
+            return switch (result) {
+                .accepted => accepted: {
+                    self.notify(false);
+                    break :accepted .accepted;
+                },
+                .queue_full => .warm_full,
+                .defer_requested => .defer_requested,
+            };
+        }
+
+        fn worker(self: *Self, slot: usize) void {
+            while (true) {
+                const observed = self.event.load(.seq_cst);
+                if (self.queues.popSlot(slot)) |work| {
+                    self.process(self.context, work);
+                    continue;
+                }
+                if (self.stopping.load(.seq_cst) and self.publishers.load(.seq_cst) == 0) {
+                    // A publisher can finish between the earlier empty pop
+                    // and our quiescence check. Recheck after that observation.
+                    if (self.queues.popSlot(slot)) |work| {
+                        self.process(self.context, work);
+                        continue;
+                    }
+                    return;
+                }
+                _ = self.sleepers.fetchAdd(1, .seq_cst);
+                // Retry after registering as a waiter: a concurrent publisher
+                // must either change the epoch or observe a registered waiter.
+                if (self.queues.popSlot(slot)) |work| {
+                    _ = self.sleepers.fetchSub(1, .seq_cst);
+                    self.process(self.context, work);
+                    continue;
+                }
+                if (self.stopping.load(.seq_cst) and self.publishers.load(.seq_cst) == 0) {
+                    _ = self.sleepers.fetchSub(1, .seq_cst);
+                    if (self.queues.popSlot(slot)) |work| {
+                        self.process(self.context, work);
+                        continue;
+                    }
+                    return;
+                }
+                std.Thread.Futex.timedWait(&self.event, observed, 50 * std.time.ns_per_ms) catch {};
+                _ = self.sleepers.fetchSub(1, .seq_cst);
+            }
+        }
+
+        /// Reject new submissions, drain accepted work, wake and join every
+        /// worker. Must be called by an external thread, never from process().
+        /// Submission callers must stop before the pool storage is destroyed.
+        pub fn stop(self: *Self) void {
+            self.stopping.store(true, .seq_cst);
+            self.notify(true);
+            for (self.threads[0..self.started]) |thread| thread.join();
+            self.started = 0;
+        }
+    };
+}
+
+test "parked workers wake, process all accepted tokens, and stop" {
+    const P = WorkerPool(4, 64, 64);
+    const count = 4000;
+    const Context = struct {
+        seen: [count]std.atomic.Value(u8),
+        completed: std.atomic.Value(usize),
+        duplicates: std.atomic.Value(usize),
+        fn process(ptr: *anyopaque, work: P.Work) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            if (c.seen[work.token - 1].fetchAdd(1, .monotonic) != 0)
+                _ = c.duplicates.fetchAdd(1, .monotonic);
+            _ = c.completed.fetchAdd(1, .release);
+        }
+    };
+    const context = try std.testing.allocator.create(Context);
+    defer std.testing.allocator.destroy(context);
+    for (&context.seen) |*v| v.* = std.atomic.Value(u8).init(0);
+    context.completed = std.atomic.Value(usize).init(0);
+    context.duplicates = std.atomic.Value(usize).init(0);
+    const pool = try std.testing.allocator.create(P);
+    defer std.testing.allocator.destroy(pool);
+    pool.init(context, Context.process);
+    try std.testing.expectEqual(P.Submit.not_started, pool.submit(1, 0, .requested));
+    try pool.start();
+    for (0..count) |i| {
+        while (true) {
+            const priority: P.Priority = switch (i % 3) {
+                0 => .warm,
+                1 => .requested,
+                else => .bump,
+            };
+            switch (pool.submit(i + 1, i, priority)) {
+                .accepted => break,
+                .warm_full, .defer_requested => std.Thread.yield() catch {},
+                .stopped, .not_started => return error.UnexpectedStop,
+            }
+        }
+    }
+    pool.stop();
+    try std.testing.expectEqual(P.Submit.stopped, pool.submit(1, 0, .requested));
+    try std.testing.expectEqual(@as(usize, count), context.completed.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), context.duplicates.load(.monotonic));
+    for (&context.seen) |*v| try std.testing.expectEqual(@as(u8, 1), v.load(.monotonic));
+}
+
+test "failed warmup is retained as failure even when discard was allowed" {
+    var state: TaskState = .{};
+    const epoch = state.warm().?;
+    try std.testing.expect(state.claim(epoch, false));
+    try std.testing.expectEqual(TaskState.Completion.retain, state.finish(epoch, true, false));
+    try std.testing.expectEqual(TaskState.RequestKind.failed, state.request().kind);
+}
+
+// Experimental C ABI for testing ownership transfer independently of the
+// runtime integration. Creating/destroying the pool must be serialized with
+// all submitters, and destroy must not be called by a pool callback. Callbacks
+// must not unwind across this C boundary. On Linux, build this Zig library
+// with -lc so foreign-language callbacks run on pthread-compatible threads.
+const NativePool = WorkerPool(32, 4096, 131072);
+const NativeCallback = *const fn (?*anyopaque, usize, usize, u8) callconv(.C) void;
+const NativeContext = struct {
+    pool: NativePool,
+    user: ?*anyopaque,
+    callback: NativeCallback,
+
+    fn process(ptr: *anyopaque, work: NativePool.Work) void {
+        const self: *NativeContext = @ptrCast(@alignCast(ptr));
+        self.callback(self.user, work.token, work.epoch, @intFromBool(work.requested));
+    }
+};
+
+/// Creates a pool of 1..32 workers. Returns null on allocation/spawn failure.
+export fn larp_pso_pool_create(user: ?*anyopaque, callback: NativeCallback, workers: usize) callconv(.C) ?*NativeContext {
+    if (workers == 0 or workers > 32) return null;
+    const ctx = std.heap.page_allocator.create(NativeContext) catch return null;
+    ctx.user = user;
+    ctx.callback = callback;
+    ctx.pool.init(ctx, NativeContext.process);
+    ctx.pool.startCount(workers) catch {
+        std.heap.page_allocator.destroy(ctx);
+        return null;
+    };
+    return ctx;
+}
+
+/// `priority`: 0 warm, 1 requested FIFO, 2 requested bump. Return values:
+/// 0 invalid, 1 accepted, 2 warm full, 3 requested deferred, 4 stopped,
+/// 5 not started. The queue owns the nonzero token only for result 1.
+export fn larp_pso_pool_submit(ctx: *NativeContext, token: usize, epoch: usize, priority: u8) callconv(.C) u8 {
+    if (token == 0) return 0;
+    const kind: NativePool.Priority = switch (priority) {
+        0 => .warm,
+        1 => .requested,
+        2 => .bump,
+        else => return 0,
+    };
+    return switch (ctx.pool.submit(token, epoch, kind)) {
+        .accepted => 1,
+        .warm_full => 2,
+        .defer_requested => 3,
+        .stopped => 4,
+        .not_started => 5,
+    };
+}
+
+/// Rejects submissions and waits for accepted callbacks to complete.
+export fn larp_pso_pool_destroy(ctx: *NativeContext) callconv(.C) void {
+    ctx.pool.stop();
+    std.heap.page_allocator.destroy(ctx);
+}
+
+test "shutdown racing producers completes every accepted token" {
+    const P = WorkerPool(4, 16, 16);
+    const Shared = struct {
+        pool: P,
+        arrived: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        accepted: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        completed: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        fn process(ptr: *anyopaque, _: P.Work) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.completed.fetchAdd(1, .seq_cst);
+        }
+        fn produce(self: *@This()) void {
+            _ = self.arrived.fetchAdd(1, .seq_cst);
+            while (true) {
+                switch (self.pool.submit(1, 1, .requested)) {
+                    .accepted => _ = self.accepted.fetchAdd(1, .seq_cst),
+                    .defer_requested => std.Thread.yield() catch {},
+                    .stopped => return,
+                    .warm_full, .not_started => unreachable,
+                }
+            }
+        }
+    };
+    for (0..20) |_| {
+        const shared = try std.testing.allocator.create(Shared);
+        defer std.testing.allocator.destroy(shared);
+        shared.* = .{ .pool = undefined };
+        shared.pool.init(shared, Shared.process);
+        try shared.pool.start();
+        var producers: [4]std.Thread = undefined;
+        for (&producers) |*t| t.* = try std.Thread.spawn(.{}, Shared.produce, .{shared});
+        while (shared.arrived.load(.seq_cst) != producers.len) std.Thread.yield() catch {};
+        while (shared.accepted.load(.seq_cst) < 100) std.Thread.yield() catch {};
+        shared.pool.stop();
+        for (producers) |t| t.join();
+        try std.testing.expectEqual(shared.accepted.load(.seq_cst), shared.completed.load(.seq_cst));
+    }
+}
+
+/// Embedded, single-membership node for a multiple-producer, single-consumer
+/// batch stack. The owner must keep the node alive while linked (normally by
+/// transferring one strong reference in Entry.token). Duplicate push returns
+/// false and does not transfer the new token. A node may only be reused after
+/// the consumer clears linked; the consumer copies Entry and next first.
+///
+/// This primitive intentionally uses atomic *batch detach*, not a Treiber
+/// single-node pop: producers never dereference the observed head, and only
+/// the sole consumer reads nodes after detachment. It is not a complete PSO
+/// spillover policy and is not connected to WorkerPool or Pending.
+pub const IntrusiveNode = struct {
+    next: std.atomic.Value(?*IntrusiveNode) = std.atomic.Value(?*IntrusiveNode).init(null),
+    linked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    entry: Entry = .{ .token = 0, .epoch = 0 },
+};
+
+pub const IntrusiveStack = struct {
+    head: std.atomic.Value(?*IntrusiveNode) = std.atomic.Value(?*IntrusiveNode).init(null),
+    consumer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    /// A successful push transfers one reference; failed push retains it.
+    pub fn push(self: *IntrusiveStack, node: *IntrusiveNode, entry: Entry) bool {
+        if (entry.token == 0) return false;
+        if (node.linked.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return false;
+        node.entry = entry;
+        var head = self.head.load(.acquire);
+        while (true) {
+            node.next.store(head, .monotonic);
+            if (self.head.cmpxchgStrong(head, node, .acq_rel, .acquire)) |observed| {
+                head = observed;
+            } else return true;
+        }
+    }
+
+    /// Detaches one batch; a simultaneous second consumer fails without
+    /// touching it. Tokens pushed during the callback form a later batch.
+    /// The callback owns each transferred token and must not unwind.
+    pub fn drainBatch(self: *IntrusiveStack, context: *anyopaque, consume: *const fn (*anyopaque, Entry) void) ?usize {
+        if (self.consumer.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return null;
+        defer self.consumer.store(false, .release);
+        var current = self.head.swap(null, .acq_rel);
+        var count: usize = 0;
+        while (current) |node| {
+            const next = node.next.load(.monotonic);
+            const entry = node.entry;
+            node.linked.store(false, .release);
+            consume(context, entry);
+            count += 1;
+            current = next;
+        }
+        return count;
+    }
+};
+
+test "intrusive stack rejects duplicate membership and transfers each token" {
+    const Values = struct {
+        items: [3]Entry = undefined,
+        len: usize = 0,
+        fn consume(ptr: *anyopaque, entry: Entry) void {
+            const v: *@This() = @ptrCast(@alignCast(ptr));
+            v.items[v.len] = entry;
+            v.len += 1;
+        }
+    };
+    var stack: IntrusiveStack = .{};
+    var nodes = [_]IntrusiveNode{.{}} ** 3;
+    var result: Values = .{};
+    for (&nodes, 1..) |*node, i| try std.testing.expect(stack.push(node, .{ .token = i, .epoch = i + 10 }));
+    try std.testing.expect(!stack.push(&nodes[0], .{ .token = 9, .epoch = 0 }));
+    try std.testing.expectEqual(@as(?usize, 3), stack.drainBatch(&result, Values.consume));
+    try std.testing.expectEqual(@as(usize, 3), result.items[0].token);
+    try std.testing.expectEqual(@as(usize, 2), result.items[1].token);
+    try std.testing.expectEqual(@as(usize, 1), result.items[2].token);
+    try std.testing.expect(stack.push(&nodes[0], .{ .token = 1, .epoch = 99 }));
+    var later: Values = .{};
+    try std.testing.expectEqual(@as(?usize, 1), stack.drainBatch(&later, Values.consume));
+    try std.testing.expectEqual(@as(usize, 99), later.items[0].epoch);
+}
+
+test "intrusive stack concurrent producers retain single membership on reused nodes" {
+    const producers = 4;
+    const iterations = 4000;
+    const Shared = struct {
+        stack: IntrusiveStack = .{},
+        nodes: [producers]IntrusiveNode = [_]IntrusiveNode{.{}} ** producers,
+        done: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        seen: [producers]usize = [_]usize{0} ** producers,
+        fn producer(s: *@This(), id: usize) void {
+            for (0..iterations) |i| {
+                while (!s.stack.push(&s.nodes[id], .{ .token = id + 1, .epoch = i })) std.atomic.spinLoopHint();
+            }
+            _ = s.done.fetchAdd(1, .release);
+        }
+        fn consume(ptr: *anyopaque, entry: Entry) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.seen[entry.token - 1] += 1;
+        }
+    };
+    var s: Shared = .{};
+    var threads: [producers]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Shared.producer, .{ &s, i });
+    while (s.done.load(.acquire) != producers) {
+        _ = s.stack.drainBatch(&s, Shared.consume).?;
+        std.atomic.spinLoopHint();
+    }
+    for (threads) |t| t.join();
+    _ = s.stack.drainBatch(&s, Shared.consume).?;
+    for (s.seen) |count| try std.testing.expectEqual(@as(usize, iterations), count);
+}
+
+test "retaining live nodes does not prevent Treiber head ABA" {
+    // Deterministic interleaving of a naive pop. All three objects remain
+    // alive for the entire test: no allocator reuse or reclamation is needed
+    // for the ABA corruption to occur.
+    const Node = struct { next: ?*@This() = null };
+    var a: Node = .{};
+    var b: Node = .{};
+    var c: Node = .{};
+    a.next = &b;
+    b.next = &c;
+    var head = std.atomic.Value(?*Node).init(&a);
+
+    // Consumer 1 reads head and next, then is preempted.
+    const old_head = head.load(.acquire);
+    const old_next = old_head.?.next;
+    try std.testing.expect(old_head.? == &a and old_next.? == &b);
+    // Consumer 2 pops A and B, then reinserts still-live A before C.
+    try std.testing.expect(head.cmpxchgStrong(&a, &b, .acq_rel, .acquire) == null);
+    try std.testing.expect(head.cmpxchgStrong(&b, &c, .acq_rel, .acquire) == null);
+    a.next = &c;
+    try std.testing.expect(head.cmpxchgStrong(&c, &a, .acq_rel, .acquire) == null);
+    // Consumer 1's stale CAS succeeds: B is resurrected despite being held
+    // by consumer 2, and the current A -> C chain is lost from the head.
+    try std.testing.expect(head.cmpxchgStrong(old_head, old_next, .acq_rel, .acquire) == null);
+    try std.testing.expect(head.load(.acquire).? == &b);
+    try std.testing.expect(a.next.? == &c);
+}
+
+/// Experimental MPMC Treiber stack with explicit hazard slots. Consumers must
+/// have unique slot numbers and leave the returned node retired until a scan
+/// confirms no hazard protects it. Its owner must retain the node and token
+/// during retirement; this primitive does not implement that ownership list.
+/// A caller may only release or reuse a retired node after recycle() succeeds.
+pub fn HazardStack(comptime consumers: usize) type {
+    if (consumers == 0) @compileError("hazard slot count must be nonzero");
+    return struct {
+        const Self = @This();
+        pub const Node = struct {
+            next: std.atomic.Value(?*Node) = std.atomic.Value(?*Node).init(null),
+            retire_next: std.atomic.Value(?*Node) = std.atomic.Value(?*Node).init(null),
+            retire_queued: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            // 0 free, 1 reserved for publication, 2 linked, 3 retired.
+            phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+            entry: Entry = .{ .token = 0, .epoch = 0 },
+        };
+        head: std.atomic.Value(?*Node) = std.atomic.Value(?*Node).init(null),
+        retired: std.atomic.Value(?*Node) = std.atomic.Value(?*Node).init(null),
+        collecting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        hazards: [consumers]std.atomic.Value(?*Node) = [_]std.atomic.Value(?*Node){std.atomic.Value(?*Node).init(null)} ** consumers,
+
+        pub fn push(self: *Self, node: *Node, entry: Entry) bool {
+            if (entry.token == 0) return false;
+            if (node.phase.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) != null) return false;
+            node.entry = entry;
+            node.phase.store(2, .seq_cst);
+            var head = self.head.load(.seq_cst);
+            while (true) {
+                node.next.store(head, .seq_cst);
+                if (self.head.cmpxchgStrong(head, node, .seq_cst, .seq_cst)) |observed| {
+                    head = observed;
+                } else return true;
+            }
+        }
+
+        /// A successful pop transfers the node and its token to the caller.
+        /// The caller owns retirement until recycle() succeeds. The slot must
+        /// not be used by another operation before this call returns.
+        pub fn pop(self: *Self, slot: usize) ?*Node {
+            std.debug.assert(slot < consumers);
+            while (true) {
+                const node = self.head.load(.seq_cst) orelse {
+                    self.hazards[slot].store(null, .seq_cst);
+                    return null;
+                };
+                self.hazards[slot].store(node, .seq_cst);
+                if (self.head.load(.seq_cst) != node) {
+                    self.hazards[slot].store(null, .seq_cst);
+                    continue;
+                }
+                const next = node.next.load(.seq_cst);
+                if (self.head.cmpxchgStrong(node, next, .seq_cst, .seq_cst) == null) {
+                    node.phase.store(3, .seq_cst);
+                    self.hazards[slot].store(null, .seq_cst);
+                    return node;
+                }
+                self.hazards[slot].store(null, .seq_cst);
+            }
+        }
+
+        /// The popped node's unique owner transfers its token to the retired
+        /// list. Its node must remain alive until a collect callback consumes
+        /// that token. False leaves ownership with the caller.
+        pub fn retire(self: *Self, node: *Node) bool {
+            if (node.phase.load(.seq_cst) != 3) return false;
+            if (node.retire_queued.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return false;
+            self.linkRetired(node);
+            return true;
+        }
+
+        fn linkRetired(self: *Self, node: *Node) void {
+            var head = self.retired.load(.acquire);
+            while (true) {
+                node.retire_next.store(head, .monotonic);
+                if (self.retired.cmpxchgStrong(head, node, .acq_rel, .acquire)) |observed| {
+                    head = observed;
+                } else return;
+            }
+        }
+
+        /// Detach and scan one batch. Unsafe-to-reclaim nodes remain on the
+        /// list with their ownership token for a later scan. A concurrent
+        /// collector returns null. The caller must arrange later retries and
+        /// quiescence on shutdown; this function is not a complete lifecycle.
+        pub fn collect(self: *Self, context: *anyopaque, release: *const fn (*anyopaque, *Node, Entry) void) ?usize {
+            if (self.collecting.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return null;
+            defer self.collecting.store(false, .release);
+            var current = self.retired.swap(null, .acq_rel);
+            var released: usize = 0;
+            while (current) |node| {
+                const next = node.retire_next.load(.monotonic);
+                // Copy before recycle marks the node available to a producer.
+                const entry = node.entry;
+                // The collector is the unique retirement owner for this node.
+                // Clear the marker while phase remains retired, before recycle
+                // permits a new generation to be pushed and retired.
+                node.retire_queued.store(false, .release);
+                if (self.recycle(node)) {
+                    release(context, node, entry);
+                    released += 1;
+                } else {
+                    const queued = self.retire(node);
+                    std.debug.assert(queued);
+                }
+                current = next;
+            }
+            return released;
+        }
+
+        /// A false return means another consumer may still dereference this
+        /// node. The owner must keep it alive and retry outside the hot path.
+        pub fn recycle(self: *Self, node: *Node) bool {
+            if (node.phase.load(.seq_cst) != 3) return false;
+            for (&self.hazards) |*hazard| {
+                if (hazard.load(.seq_cst) == node) return false;
+            }
+            return node.phase.cmpxchgStrong(3, 0, .seq_cst, .seq_cst) == null;
+        }
+    };
+}
+
+test "hazard prevents a popped node from being reused while observed" {
+    const Stack = HazardStack(2);
+    var stack: Stack = .{};
+    var node: Stack.Node = .{};
+    try std.testing.expect(stack.push(&node, .{ .token = 1, .epoch = 1 }));
+    // Simulate a consumer suspended after publishing its hazard.
+    stack.hazards[0].store(&node, .seq_cst);
+    const popped = stack.pop(1).?;
+    try std.testing.expect(popped == &node);
+    try std.testing.expect(!stack.recycle(popped));
+    try std.testing.expect(!stack.push(&node, .{ .token = 2, .epoch = 2 }));
+    stack.hazards[0].store(null, .seq_cst);
+    try std.testing.expect(stack.recycle(popped));
+    try std.testing.expect(stack.push(&node, .{ .token = 2, .epoch = 2 }));
+    const popped_again = stack.pop(1).?;
+    try std.testing.expectEqual(@as(usize, 2), popped_again.entry.epoch);
+    try std.testing.expect(stack.recycle(popped_again));
+}
+
+test "MPMC hazard stack transfers distinct nodes exactly once" {
+    const producers = 4;
+    const readers = 4;
+    const each = 1000;
+    const total = producers * each;
+    const Stack = HazardStack(readers);
+    const Shared = struct {
+        stack: Stack = .{},
+        nodes: [total]Stack.Node = [_]Stack.Node{.{}} ** total,
+        seen: [total]std.atomic.Value(u8) = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** total,
+        complete: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        duplicates: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        fn produce(s: *@This(), id: usize) void {
+            for (0..each) |i| {
+                const at = id * each + i;
+                std.debug.assert(s.stack.push(&s.nodes[at], .{ .token = at + 1, .epoch = at }));
+            }
+        }
+        fn consume(s: *@This(), slot: usize) void {
+            while (s.complete.load(.acquire) < total) {
+                if (s.stack.pop(slot)) |node| {
+                    const entry = node.entry;
+                    if (s.seen[entry.token - 1].fetchAdd(1, .monotonic) != 0)
+                        _ = s.duplicates.fetchAdd(1, .monotonic);
+                    // No node is ever freed or pushed again in this test, but
+                    // exercise the retirement gate before counting it done.
+                    while (!s.stack.recycle(node)) std.atomic.spinLoopHint();
+                    _ = s.complete.fetchAdd(1, .release);
+                } else std.atomic.spinLoopHint();
+            }
+        }
+    };
+    const s = try std.testing.allocator.create(Shared);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{};
+    var reader_threads: [readers]std.Thread = undefined;
+    for (&reader_threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Shared.consume, .{ s, i });
+    var producer_threads: [producers]std.Thread = undefined;
+    for (&producer_threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Shared.produce, .{ s, i });
+    for (producer_threads) |t| t.join();
+    for (reader_threads) |t| t.join();
+    try std.testing.expectEqual(@as(usize, total), s.complete.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), s.duplicates.load(.monotonic));
+    for (&s.seen) |*v| try std.testing.expectEqual(@as(u8, 1), v.load(.monotonic));
+}
+
+test "MPMC hazard stack permits node reuse after hazards retire" {
+    const readers = 4;
+    const count = 16;
+    const iterations = 3000;
+    const Stack = HazardStack(readers);
+    const Shared = struct {
+        stack: Stack = .{},
+        nodes: [count]Stack.Node = [_]Stack.Node{.{}} ** count,
+        claimed: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        fn cycle(s: *@This(), slot: usize) void {
+            for (0..iterations) |_| {
+                var node: ?*Stack.Node = null;
+                while (node == null) {
+                    node = s.stack.pop(slot);
+                    if (node == null) std.atomic.spinLoopHint();
+                }
+                const entry = node.?.entry;
+                while (!s.stack.recycle(node.?)) std.atomic.spinLoopHint();
+                std.debug.assert(s.stack.push(node.?, entry));
+                _ = s.claimed.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    const s = try std.testing.allocator.create(Shared);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{};
+    for (&s.nodes, 1..) |*node, i| try std.testing.expect(s.stack.push(node, .{ .token = i, .epoch = i }));
+    var threads: [readers]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Shared.cycle, .{ s, i });
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(@as(usize, readers * iterations), s.claimed.load(.monotonic));
+    var seen = [_]bool{false} ** count;
+    var remaining: usize = 0;
+    while (s.stack.pop(0)) |node| {
+        const id = node.entry.token - 1;
+        try std.testing.expect(id < count and !seen[id]);
+        seen[id] = true;
+        try std.testing.expect(s.stack.recycle(node));
+        remaining += 1;
+    }
+    try std.testing.expectEqual(@as(usize, count), remaining);
+}
+
+test "retired ownership is retained until every hazard clears" {
+    const Stack = HazardStack(2);
+    const Tracker = struct {
+        released: usize = 0,
+        token: usize = 0,
+        fn release(ptr: *anyopaque, _: *Stack.Node, entry: Entry) void {
+            const tracker: *@This() = @ptrCast(@alignCast(ptr));
+            tracker.released += 1;
+            tracker.token = entry.token;
+        }
+    };
+    var stack: Stack = .{};
+    var node: Stack.Node = .{};
+    var tracker: Tracker = .{};
+    try std.testing.expect(stack.push(&node, .{ .token = 91, .epoch = 7 }));
+    stack.hazards[0].store(&node, .seq_cst);
+    const popped = stack.pop(1).?;
+    try std.testing.expect(stack.retire(popped));
+    try std.testing.expect(!stack.retire(popped));
+    try std.testing.expectEqual(@as(?usize, 0), stack.collect(&tracker, Tracker.release));
+    try std.testing.expectEqual(@as(usize, 0), tracker.released);
+    try std.testing.expect(!stack.push(&node, .{ .token = 92, .epoch = 8 }));
+    stack.hazards[0].store(null, .seq_cst);
+    try std.testing.expectEqual(@as(?usize, 1), stack.collect(&tracker, Tracker.release));
+    try std.testing.expectEqual(@as(usize, 1), tracker.released);
+    try std.testing.expectEqual(@as(usize, 91), tracker.token);
+    try std.testing.expectEqual(@as(?usize, 0), stack.collect(&tracker, Tracker.release));
+    try std.testing.expect(stack.push(&node, .{ .token = 92, .epoch = 8 }));
+    try std.testing.expect(stack.pop(1) != null);
+    try std.testing.expect(stack.recycle(&node));
+}
+
+test "bump capacity is recovered after hazard-safe retirement" {
+    const Q = PriorityQueues(2, 2);
+    var q: Q = undefined;
+    q.init();
+    try std.testing.expectEqual(Q.Admission.accepted, q.bumpRequested(1, 11));
+    try std.testing.expectEqual(Q.Admission.accepted, q.bumpRequested(2, 12));
+    try std.testing.expectEqual(Q.Admission.defer_requested, q.bumpRequested(3, 13));
+    try std.testing.expectEqual(@as(usize, 2), q.pop().?.token);
+    try std.testing.expectEqual(Q.Admission.accepted, q.bumpRequested(3, 13));
+    try std.testing.expectEqual(@as(usize, 3), q.pop().?.token);
+    try std.testing.expectEqual(@as(usize, 1), q.pop().?.token);
+    try std.testing.expect(q.pop() == null);
+}
