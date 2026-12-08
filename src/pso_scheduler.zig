@@ -1034,8 +1034,29 @@ pub fn HazardStack(comptime consumers: usize) type {
             retire_queued: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
             // 0 free, 1 reserved for publication, 2 linked, 3 retired.
             phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+            // A mark records a request on this publication only. It does not
+            // move the node or by itself guarantee front-of-queue priority.
+            node_state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
             entry: Entry = .{ .token = 0, .epoch = 0 },
         };
+        const linked: u32 = 1;
+        const bumped: u32 = 2;
+        const claimed: u32 = 4;
+        pub const Mark = enum { marked, already_marked, unavailable };
+
+        /// The caller must keep the containing allocation alive for this call.
+        /// CAS, rather than load-then-fetchOr, linearizes against claim.
+        pub fn markBumped(node: *Node) Mark {
+            var state = node.node_state.load(.seq_cst);
+            while (true) {
+                if (state & linked == 0 or state & claimed != 0) return .unavailable;
+                if (state & bumped != 0) return .already_marked;
+                if (node.node_state.cmpxchgStrong(state, state | bumped, .seq_cst, .seq_cst)) |seen| {
+                    state = seen;
+                } else return .marked;
+            }
+        }
+
         head: std.atomic.Value(?*Node) = std.atomic.Value(?*Node).init(null),
         retired: std.atomic.Value(?*Node) = std.atomic.Value(?*Node).init(null),
         collecting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1045,6 +1066,7 @@ pub fn HazardStack(comptime consumers: usize) type {
             if (entry.token == 0) return false;
             if (node.phase.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) != null) return false;
             node.entry = entry;
+            node.node_state.store(linked, .seq_cst);
             node.phase.store(2, .seq_cst);
             var head = self.head.load(.seq_cst);
             while (true) {
@@ -1072,6 +1094,7 @@ pub fn HazardStack(comptime consumers: usize) type {
                 }
                 const next = node.next.load(.seq_cst);
                 if (self.head.cmpxchgStrong(node, next, .seq_cst, .seq_cst) == null) {
+                    _ = node.node_state.fetchOr(claimed, .seq_cst);
                     node.phase.store(3, .seq_cst);
                     self.hazards[slot].store(null, .seq_cst);
                     return node;
@@ -1367,4 +1390,53 @@ test "intrusive overflow retains saturated entries until hazard-safe delivery" {
     while (fifo.popEntry()) |entry| Tracker.deliver(&tracker, &nodes[0], entry);
     try std.testing.expectEqual(@as(usize, 5), tracker.count);
     for (tracker.seen) |seen| try std.testing.expect(seen);
+}
+
+test "in-place bump is serialized against claim and cannot mark retired nodes" {
+    const Stack = HazardStack(1);
+    var stack: Stack = .{};
+    var node: Stack.Node = .{};
+    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node));
+    try std.testing.expect(stack.push(&node, .{ .token = 7, .epoch = 1 }));
+    try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node));
+    try std.testing.expectEqual(Stack.Mark.already_marked, Stack.markBumped(&node));
+    try std.testing.expect(stack.pop(0).? == &node);
+    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node));
+    try std.testing.expect(stack.recycle(&node));
+    try std.testing.expectEqual(Stack.Mark.unavailable, Stack.markBumped(&node));
+    try std.testing.expect(stack.push(&node, .{ .token = 7, .epoch = 2 }));
+    try std.testing.expectEqual(Stack.Mark.marked, Stack.markBumped(&node));
+    try std.testing.expect(stack.pop(0).? == &node);
+    try std.testing.expect(stack.recycle(&node));
+}
+
+test "racing bump and claim preserve the winning mark" {
+    const Stack = HazardStack(1);
+    const Race = struct {
+        stack: Stack = .{},
+        node: Stack.Node = .{},
+        go: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        result: Stack.Mark = .unavailable,
+        fn marker(self: *@This()) void {
+            while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+            self.result = Stack.markBumped(&self.node);
+        }
+    };
+    for (0..256) |_| {
+        var race: Race = .{};
+        try std.testing.expect(race.stack.push(&race.node, .{ .token = 1, .epoch = 1 }));
+        const thread = try std.Thread.spawn(.{}, Race.marker, .{&race});
+        race.go.store(true, .release);
+        try std.testing.expect(race.stack.pop(0).? == &race.node);
+        thread.join();
+        const state = race.node.node_state.load(.seq_cst);
+        try std.testing.expect(state & 4 != 0);
+        if (race.result == .marked) {
+            try std.testing.expect(state & 2 != 0);
+        } else {
+            try std.testing.expectEqual(Stack.Mark.unavailable, race.result);
+            try std.testing.expect(state & 2 == 0);
+        }
+        try std.testing.expect(race.stack.recycle(&race.node));
+    }
 }
