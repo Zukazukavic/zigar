@@ -728,10 +728,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    queue.bump(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -1300,6 +1297,14 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// Front-load a requested entry without changing the number of pending
+    /// pipelines; stale copies are skipped by `pop` after a claim.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+            self.requested.push_front(p.clone());
+        }
+    }
+
     fn pop(&mut self) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -1556,6 +1561,49 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &queued));
         assert!(queue.pop().is_none());
         assert_eq!(queue.push(&promoted, REQUESTED), None);
+    }
+
+    #[test]
+    fn queue_bump_of_middle_request_runs_before_fifo() {
+        let mut queue = Queue::new();
+        let first = Arc::new(Pending::new(Vec::new(), None));
+        let bumped = Arc::new(Pending::new(Vec::new(), None));
+        let last = Arc::new(Pending::new(Vec::new(), None));
+        for pending in [&first, &bumped, &last] {
+            assert_eq!(queue.push(pending, REQUESTED), Some(true));
+        }
+        queue.bump(&bumped);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &bumped));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &first));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &last));
+        assert!(queue.pop().is_none());
+        // A bump after claim cannot add a second compile.
+        queue.bump(&bumped);
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn queue_concurrent_warmup_promotion_keeps_one_requested_task() {
+        use std::sync::Barrier;
+        for _ in 0..256 {
+            let queue = Arc::new(Mutex::new(Queue::new()));
+            let pending = Arc::new(Pending::new(Vec::new(), None));
+            let barrier = Arc::new(Barrier::new(3));
+            std::thread::scope(|scope| {
+                for priority in [QUEUED, REQUESTED] {
+                    let (queue, pending, barrier) = (&queue, &pending, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        queue.lock().unwrap().push(pending, priority);
+                    });
+                }
+                barrier.wait();
+            });
+            let mut queue = queue.lock().unwrap();
+            assert_eq!(pending.queue_state.load(Ordering::Relaxed), REQUESTED);
+            assert!(Arc::ptr_eq(&queue.pop().unwrap(), &pending));
+            assert!(queue.pop().is_none());
+        }
     }
 
     #[test]
