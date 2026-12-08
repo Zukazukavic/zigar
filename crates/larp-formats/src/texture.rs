@@ -289,6 +289,10 @@ impl Layout {
         if !valid {
             return Err(Error::Invalid);
         }
+        #[cfg(feature = "zig-texture")]
+        if let Some(layout) = zig_layout(d) {
+            return Ok(layout);
+        }
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
@@ -811,7 +815,81 @@ struct ZigWalk {
 }
 
 #[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigDesc {
+    dimension: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    element_bytes: u32,
+    block: u32,
+    samples: u32,
+    swizzle: u32,
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigMip {
+    width: u32,
+    height: u32,
+    depth: u32,
+    pitch: u32,
+    rows: u32,
+    depth_pitch: u32,
+    offset: u64,
+    has_tail: u32,
+    tail_offset: u32,
+    tail_x: u32,
+    tail_y: u32,
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigLayout {
+    block: [u32; 3],
+    thick: u32,
+    slices: u32,
+    first_tail_mip: u32,
+    slice_size: u64,
+    size: u64,
+    alignment: u64,
+    mips: [ZigMip; 16],
+}
+
+/// Convert the Zig layout into the existing public Rust representation.
+/// The address patterns remain Rust-owned and use the shared Zig spread routine.
+#[cfg(feature = "zig-texture")]
+fn zig_layout(d: Desc) -> Option<Layout> {
+    let input = ZigDesc {
+        dimension: match d.dimension { Dimension::Tex1d => 0, Dimension::Tex2d => 1, Dimension::Tex3d => 2 },
+        width: d.width, height: d.height, depth: d.depth, mips: d.mips,
+        element_bytes: d.element_bytes, block: d.block, samples: d.samples, swizzle: d.swizzle.0,
+    };
+    let mut out = std::mem::MaybeUninit::<ZigLayout>::uninit();
+    // Zig validates the description and initializes the whole output on success.
+    if unsafe { larp_zig_texture_layout(&input, out.as_mut_ptr()) } == 0 { return None; }
+    let out = unsafe { out.assume_init() };
+    let mips = out.mips.into_iter().take(d.mips as usize).map(|m| Mip {
+        width: m.width, height: m.height, depth: m.depth,
+        pitch: m.pitch, rows: m.rows, depth_pitch: m.depth_pitch, offset: m.offset,
+        tail: (m.has_tail != 0).then_some(Tail { offset: m.tail_offset, x: m.tail_x, y: m.tail_y }),
+    }).collect();
+    let thick = out.thick != 0;
+    let block_log2 = d.swizzle.block_log2()?;
+    let addressable = block_log2 != 0 && !d.swizzle.xor() && d.samples == 1;
+    let pattern = if addressable {
+        let kind = if thick { 2 } else { usize::from(d.swizzle.display()) };
+        pattern(kind, d.element_bytes.trailing_zeros(), block_log2).map(|bits| spread(&bits))
+    } else { Default::default() };
+    Some(Layout { desc: d, block: out.block, thick, slices: out.slices,
+        slice_size: out.slice_size, size: out.size, alignment: out.alignment,
+        first_tail_mip: out.first_tail_mip, mips, pattern })
+}
+
+#[cfg(feature = "zig-texture")]
 unsafe extern "C" {
+    fn larp_zig_texture_layout(d: *const ZigDesc, out: *mut ZigLayout) -> u8;
     fn larp_zig_walk(w: *const ZigWalk, src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize, runs: *const CopyRun, runs_len: usize, y_pattern: *const u32, y_len: usize, z_pattern: *const u32, z_len: usize, detile: bool) -> u8;
     fn larp_zig_spread(bits: *const u32, bits_len: usize, output: *mut u32, output_len: usize) -> u8;
     fn larp_zig_copy_runs(src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize, runs: *const CopyRun, run_count: usize, tiled_row: usize, linear_row: usize, detile: bool) -> u8;
@@ -1042,5 +1120,37 @@ mod zig_walk_tests {
                 assert_eq!(input, output);
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "zig-texture"))]
+mod zig_layout_tests {
+    use super::*;
+
+    #[test]
+    fn zig_layout_matches_original_for_many_valid_descriptions() {
+        let mut count = 0;
+        for dimension in [Dimension::Tex1d, Dimension::Tex2d, Dimension::Tex3d] {
+            for swizzle in [0, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 23, 24, 25, 26, 27] {
+                for &(width, height, depth) in &[(1, 1, 1), (17, 13, 3), (257, 129, 7), (1024, 513, 16), (3, 2, 13), (16384, 1, 2)] {
+                    for mips in [1, 3, 8, 16] {
+                        for element_bytes in [1, 2, 4, 8, 16] {
+                            for block in [1, 4] {
+                                for samples in [1, 2, 4, 8] {
+                                    let d = Desc { dimension, width, height: if dimension == Dimension::Tex1d { 1 } else { height }, depth, mips, element_bytes, block, samples, swizzle: Swizzle(swizzle) };
+                                    if Layout::new(&d).is_err() { continue; }
+                                    let log = d.swizzle.block_log2().unwrap();
+                                    let expected = if log == 0 { Layout::linear(d) } else { Layout::tiled(d, log) };
+                                    let actual = zig_layout(d).expect("Zig rejected valid Rust layout");
+                                    assert_eq!(actual, expected, "{d:?}");
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(count > 10000, "only {count} cases tested");
     }
 }

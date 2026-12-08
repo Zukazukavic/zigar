@@ -2,6 +2,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=../../src/texture_copy.zig");
+    println!("cargo:rerun-if-changed=../../src/texture_layout.zig");
     println!("cargo:rerun-if-env-changed=ZIG");
     if env::var_os("CARGO_FEATURE_ZIG_TEXTURE").is_none() { return; }
     let target = env::var("TARGET").expect("Cargo TARGET");
@@ -15,6 +16,7 @@ fn main() {
     let zig = env::var_os("ZIG").unwrap_or_else(|| "zig".into());
     let status = Command::new(zig).arg("build-lib").arg("../../src/texture_copy.zig")
         .args(["-O", "ReleaseFast", "-target", zig_target])
+        .args(if target.contains("linux") { &["-fPIC"][..] } else { &[][..] })
         .arg(format!("-femit-bin={}", lib.display()))
         .status().expect("could not run Zig: install Zig 0.14.0-dev.2456 or set ZIG");
     assert!(status.success(), "Zig texture library failed to compile");
