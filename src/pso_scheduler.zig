@@ -1294,3 +1294,77 @@ test "bump capacity is recovered after hazard-safe retirement" {
     try std.testing.expectEqual(@as(usize, 1), q.pop().?.token);
     try std.testing.expect(q.pop() == null);
 }
+
+/// Experimental intrusive overflow primitive. Each published node and its
+/// token remain owned by the list until the reclamation callback runs. A node
+/// may represent only one outstanding entry, including during retirement.
+/// This is not yet connected to PriorityQueues, the pool, or Rust Pending;
+/// in particular it does not implement promotion of an already linked node.
+pub fn IntrusiveOverflow(comptime consumers: usize) type {
+    return struct {
+        const Self = @This();
+        const Stack = HazardStack(consumers);
+        pub const Node = Stack.Node;
+        stack: Stack = .{},
+
+        /// False means the caller retains the token (including if node is
+        /// already linked/retired); it is not safe to drop work on false.
+        pub fn push(self: *Self, node: *Node, entry: Entry) bool {
+            return self.stack.push(node, entry);
+        }
+
+        /// Transfers a popped entry to retirement, not to the worker: another
+        /// consumer could still hold a hazard on the embedded node. Callers
+        /// must keep collecting until all retired entries have been delivered.
+        pub fn retireOne(self: *Self, slot: usize) bool {
+            const node = self.stack.pop(slot) orelse return false;
+            if (!self.stack.retire(node)) unreachable;
+            return true;
+        }
+
+        /// Callback owns the entry only after a successful hazard scan. A
+        /// callback may release the token and embedded node; it must not read
+        /// the node after releasing the last owning reference. Re-enqueue must
+        /// independently hold a reference to the same node throughout push.
+        pub fn collect(self: *Self, context: *anyopaque, deliver: *const fn (*anyopaque, *Node, Entry) void) ?usize {
+            return self.stack.collect(context, deliver);
+        }
+    };
+}
+
+test "intrusive overflow retains saturated entries until hazard-safe delivery" {
+    const Overflow = IntrusiveOverflow(2);
+    const Tracker = struct {
+        seen: [5]bool = [_]bool{false} ** 5,
+        count: usize = 0,
+        fn deliver(ptr: *anyopaque, _: *Overflow.Node, entry: Entry) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(entry.token > 0 and entry.token <= self.seen.len);
+            const index = entry.token - 1;
+            std.debug.assert(!self.seen[index]);
+            self.seen[index] = true;
+            self.count += 1;
+        }
+    };
+    var fifo: Ring(2) = undefined;
+    fifo.init();
+    var overflow: Overflow = .{};
+    var nodes = [_]Overflow.Node{.{}} ** 3;
+    var tracker: Tracker = .{};
+    for (1..6) |token| {
+        const entry = Entry{ .token = token, .epoch = 1 };
+        if (!fifo.pushEntry(entry)) try std.testing.expect(overflow.push(&nodes[token - 3], entry));
+    }
+    // Simulate a consumer that observed the top before another popped it.
+    overflow.stack.hazards[0].store(&nodes[2], .seq_cst);
+    try std.testing.expect(overflow.retireOne(1));
+    try std.testing.expectEqual(@as(?usize, 0), overflow.collect(&tracker, Tracker.deliver));
+    try std.testing.expect(!overflow.push(&nodes[2], .{ .token = 5, .epoch = 2 }));
+    overflow.stack.hazards[0].store(null, .seq_cst);
+    try std.testing.expectEqual(@as(?usize, 1), overflow.collect(&tracker, Tracker.deliver));
+    while (overflow.retireOne(1)) {}
+    try std.testing.expectEqual(@as(?usize, 2), overflow.collect(&tracker, Tracker.deliver));
+    while (fifo.popEntry()) |entry| Tracker.deliver(&tracker, &nodes[0], entry);
+    try std.testing.expectEqual(@as(usize, 5), tracker.count);
+    for (tracker.seen) |seen| try std.testing.expect(seen);
+}
