@@ -110,3 +110,102 @@ test "spread builds address lookup tables and rejects malformed patterns" {
     try std.testing.expectError(error.InvalidPattern, spread(&.{32}, out[0..2]));
     try std.testing.expectError(error.InvalidPattern, spread(&.{ 0, 1 }, &out));
 }
+
+/// Description of a validated subresource, supplied by the Rust layout code.
+/// Sizes and offsets are in bytes except for coordinates, dimensions and pitch.
+pub const Walk = extern struct {
+    width_bytes: usize,
+    height: usize,
+    depth: usize,
+    first_slice: usize,
+    row_pitch: usize,
+    depth_pitch: usize,
+    element_bytes: usize,
+    mip_pitch: usize,
+    mip_offset: usize,
+    slice_size: usize,
+    block_width: usize,
+    block_height: usize,
+    block_depth: usize,
+    alignment: usize,
+    tail_y: usize,
+    thick: usize,
+    linear: usize,
+};
+
+const WalkError = error{Invalid};
+fn add(a: usize, b: usize) WalkError!usize {
+    return std.math.add(usize, a, b) catch error.Invalid;
+}
+fn mul(a: usize, b: usize) WalkError!usize {
+    return std.math.mul(usize, a, b) catch error.Invalid;
+}
+
+fn rowOffsets(w: Walk, z: usize, y: usize, y_pattern: []const u32, z_pattern: []const u32) WalkError!struct { usize, usize } {
+    const slice_z = try add(w.first_slice, z);
+    if (w.block_depth == 0) return error.Invalid;
+    const slice = if (w.thick != 0) slice_z / w.block_depth else slice_z;
+    const inner = if (w.thick != 0) slice_z % w.block_depth else 0;
+    const base = try add(try mul(slice, w.slice_size), w.mip_offset);
+    const linear_row = try add(try mul(z, w.depth_pitch), try mul(y, w.row_pitch));
+    if (w.linear != 0) {
+        const row = try mul(try mul(y, w.mip_pitch), w.element_bytes);
+        return .{ try add(base, row), linear_row };
+    }
+    if (w.block_width == 0 or w.block_height == 0 or w.alignment == 0) return error.Invalid;
+    const yy = try add(y, w.tail_y);
+    const yi = yy % w.block_height;
+    if (yi >= y_pattern.len or inner >= z_pattern.len) return error.Invalid;
+    const blocks = try mul(yy / w.block_height, w.mip_pitch / w.block_width);
+    const row = try add(try mul(blocks, w.alignment), y_pattern[yi] | z_pattern[inner]);
+    return .{ try add(base, row), linear_row };
+}
+
+/// Traverse every depth slice and row. Validate all ranges first so that a
+/// malformed request cannot leave a partially written destination. The caller
+/// owns the run list and the non-overlapping source and destination buffers.
+pub fn walk(w: Walk, direction: Direction, src: []const u8, dst: []u8, runs: []const Run, y_pattern: []const u32, z_pattern: []const u32) WalkError!void {
+    if (w.height == 0 or w.depth == 0 or w.row_pitch < w.width_bytes) return error.Invalid;
+    // Two passes preserve the original fallback's all-or-nothing behavior.
+    for (0..2) |pass| {
+        for (0..w.depth) |z| {
+            for (0..w.height) |y| {
+                const tiled_row, const linear_row = try rowOffsets(w, z, y, y_pattern, z_pattern);
+                if (w.linear != 0) {
+                    const from = if (direction == .detile) tiled_row else linear_row;
+                    const to = if (direction == .detile) linear_row else tiled_row;
+                    _ = range(from, 0, w.width_bytes, src.len) catch return error.Invalid;
+                    _ = range(to, 0, w.width_bytes, dst.len) catch return error.Invalid;
+                    if (pass == 1) @memcpy(dst[to..][0..w.width_bytes], src[from..][0..w.width_bytes]);
+                } else {
+                    for (runs) |run| {
+                        const from = if (direction == .detile) try add(tiled_row, run.tiled) else try add(linear_row, run.linear);
+                        const to = if (direction == .detile) try add(linear_row, run.linear) else try add(tiled_row, run.tiled);
+                        _ = range(from, 0, run.len, src.len) catch return error.Invalid;
+                        _ = range(to, 0, run.len, dst.len) catch return error.Invalid;
+                        if (pass == 1) @memcpy(dst[to..][0..run.len], src[from..][0..run.len]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export fn larp_zig_walk(w: *const Walk, src: [*]const u8, src_len: usize, dst: [*]u8, dst_len: usize, runs: [*]const Run, runs_len: usize, y_pattern: [*]const u32, y_len: usize, z_pattern: [*]const u32, z_len: usize, detile: bool) callconv(.C) u8 {
+    walk(w.*, if (detile) .detile else .tile, src[0..src_len], dst[0..dst_len], runs[0..runs_len], y_pattern[0..y_len], z_pattern[0..z_len]) catch return 0;
+    return 1;
+}
+
+test "walk copies multiple rows and slices and rejects insufficient buffers" {
+    const w = Walk{ .width_bytes = 2, .height = 2, .depth = 2, .first_slice = 0, .row_pitch = 3, .depth_pitch = 7, .element_bytes = 1, .mip_pitch = 4, .mip_offset = 0, .slice_size = 8, .block_width = 1, .block_height = 1, .block_depth = 1, .alignment = 1, .tail_y = 0, .thick = 0, .linear = 1 };
+    const linear = [_]u8{ 1, 2, 0, 3, 4, 0, 0, 5, 6, 0, 7, 8 };
+    var tiled = [_]u8{0} ** 16;
+    try walk(w, .tile, &linear, &tiled, &.{}, &.{}, &.{});
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0, 7, 8, 0, 0 }, &tiled);
+    var restored = [_]u8{0} ** linear.len;
+    try walk(w, .detile, &tiled, &restored, &.{}, &.{}, &.{});
+    try std.testing.expectEqualSlices(u8, &linear, &restored);
+    var small = [_]u8{9} ** 8;
+    try std.testing.expectError(error.Invalid, walk(w, .tile, &linear, &small, &.{}, &.{}, &.{}));
+    try std.testing.expectEqualSlices(u8, &([_]u8{9} ** 8), &small);
+}
