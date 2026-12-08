@@ -4,8 +4,8 @@
 //!
 //! Six block formats share this scheduler: each has 12 or 16 lanes and one
 //! or two symbols per block. The caller supplies the original parsed model
-//! tables. The AVX2 implementation remains in Rust and is still preferred
-//! on supported CPUs; this implementation replaces the scalar fallback.
+//! tables. The separate Zig AVX2 implementation is preferred on supported
+//! CPUs; this implementation is the scalar path for the experimental build.
 const std = @import("std");
 const model_count = 128;
 const bucket_count = 9;

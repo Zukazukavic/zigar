@@ -266,3 +266,11 @@ export fn larp_zig_bcpack_avx2_models(freq: *const [128][9]u32, starts: *const [
         }
     }
 }
+
+test "model ABI" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(Bucket));
+    try std.testing.expectEqual(@as(usize, 256), @offsetOf(Model, "buckets"));
+    try std.testing.expectEqual(@as(usize, 400), @offsetOf(Model, "start"));
+    try std.testing.expectEqual(@as(usize, 448), @sizeOf(Model));
+    try std.testing.expectEqual(@as(usize, 16), @alignOf(Model));
+}

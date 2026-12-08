@@ -45,7 +45,7 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// that filled it, and is emptied when either changes.
 pub const IDENTITY: [&[u8]; 7] = [
     include_bytes!("bcpack.rs"),
-    include_bytes!("bcpack/avx2.rs"),
+    include_bytes!("../../../src/bcpack_avx2.zig"),
     BUILTIN,
     if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack.zig") } else { b"rust-plain-bcpack" },
     if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack_lanes.zig") } else { b"rust-scalar-lanes" },
@@ -2011,10 +2011,6 @@ mod tests {
                         let mut next = input.iter().copied();
                         let w = lanes(&t, widths, per, blocks, |_| next.next(), &mut want);
                         let g = avx2::lanes(&t, widths, per, blocks, input, &mut got);
-                        let mut candidate = vec![0xa5u8; records.len()];
-                        let c = avx2::candidate(&t, widths, per, blocks, input, &mut candidate);
-                        assert_eq!(c, w, "candidate BC{bc}, {blocks} blocks, input {n}");
-                        if w.is_ok() { assert_eq!(candidate, want, "candidate BC{bc}, {blocks} blocks, input {n}"); }
                         assert_eq!(g, w, "BC{bc}, {blocks} blocks, input {n}");
                         if w.is_ok() {
                             assert!(got == want, "BC{bc}, {blocks} blocks, input {n}");
@@ -2077,11 +2073,9 @@ mod tests {
                     let zig = time(&mut |o| {
                         assert!(zig_lanes(t, widths, per, blocks, std::hint::black_box(&src), o));
                     });
-                    println!("BC{bc} {name}: Zig scalar {:.1} ns/block, Rust AVX2 {:.1} ns/block",
+                    println!("BC{bc} {name}: Zig scalar {:.1} ns/block, Zig AVX2 {:.1} ns/block",
                         zig * 1e9 / blocks as f64, fast * 1e9 / blocks as f64);
                 }
-                let candidate = time(&mut |o| avx2::candidate(t, widths, per, blocks, std::hint::black_box(&src), o).unwrap());
-                println!("::notice title=Zig AVX2::BC{bc} {name}: {:.1} ns/block, ratio {:.2}", candidate * 1e9 / blocks as f64, candidate / fast);
                 all_scalar += scalar;
                 all_avx2 += fast;
                 println!(
