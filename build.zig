@@ -23,6 +23,24 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(avx2_abi_tests).step);
+    const scheduler_tests = b.addTest(.{
+        .root_source_file = b.path("src/pso_scheduler.zig"),
+        .target = target,
+        .optimize = optimize,
+        // Required for foreign-language callbacks on pthread platforms.
+        .link_libc = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(scheduler_tests).step);
+    // Explicit experimental artifact; not yet linked into larp-gpu.
+    const scheduler_lib = b.addStaticLibrary(.{
+        .name = "larp_pso_prototype",
+        .root_source_file = b.path("src/pso_scheduler.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const install_scheduler = b.addInstallArtifact(scheduler_lib, .{});
+    b.step("pso-prototype", "Build experimental PSO C ABI library").dependOn(&install_scheduler.step);
     const frontend_tests = b.addTest(.{
         .root_source_file = b.path("src/frontend.zig"),
         .target = target,

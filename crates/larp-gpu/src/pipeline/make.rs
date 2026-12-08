@@ -1572,6 +1572,116 @@ mod tests {
         assert!(queue.pop().is_none());
     }
 
+    /// Exercises the actual Pending ownership layout through the prototype
+    /// Zig pool. COM objects below are test doubles, never a driver PSO.
+    #[cfg(feature = "zig-pso-prototype")]
+    #[test]
+    fn zig_pso_ffi_real_pending_and_mock_com_release() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
+
+        unsafe extern "C" {
+            fn larp_pso_pool_create(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8), workers: usize) -> *mut c_void;
+            fn larp_pso_pool_submit(pool: *mut c_void, token: usize, epoch: usize, priority: u8) -> u8;
+            fn larp_pso_pool_destroy(pool: *mut c_void);
+        }
+
+        // Only IUnknown::Release is called by this test. This object is not
+        // a functional D3D12 implementation and must never reach a driver.
+        #[repr(C)]
+        struct VTable {
+            query: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+        #[repr(C)]
+        struct FakeCom {
+            vtable: *const VTable,
+            refs: AtomicU32,
+            releases: Arc<AtomicUsize>,
+        }
+        unsafe extern "system" fn query(_: *mut c_void, _: *const c_void, out: *mut *mut c_void) -> i32 {
+            if !out.is_null() { unsafe { *out = std::ptr::null_mut() }; }
+            0x8000_4002u32 as i32
+        }
+        unsafe extern "system" fn add_ref(ptr: *mut c_void) -> u32 {
+            unsafe { &*ptr.cast::<FakeCom>() }.refs.fetch_add(1, Ordering::SeqCst) + 1
+        }
+        unsafe extern "system" fn release(ptr: *mut c_void) -> u32 {
+            let obj = unsafe { &*ptr.cast::<FakeCom>() };
+            let left = obj.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+            if left == 0 {
+                obj.releases.fetch_add(1, Ordering::SeqCst);
+                drop(unsafe { Box::from_raw(ptr.cast::<FakeCom>()) });
+            }
+            left
+        }
+        static VTABLE: VTable = VTable { query, add_ref, release };
+        fn fake(releases: &Arc<AtomicUsize>) -> *mut c_void {
+            Box::into_raw(Box::new(FakeCom { vtable: &VTABLE, refs: AtomicU32::new(1), releases: Arc::clone(releases) })).cast()
+        }
+        struct Hooks { allow: AtomicBool, started: AtomicBool, completed: AtomicUsize }
+        struct Pool<'a> { raw: *mut c_void, hooks: &'a Hooks }
+        impl Drop for Pool<'_> {
+            fn drop(&mut self) {
+                self.hooks.allow.store(true, Ordering::Release);
+                unsafe { larp_pso_pool_destroy(self.raw) };
+            }
+        }
+        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u8) {
+            // One accepted token owns exactly one Arc::into_raw reference.
+            let hooks = unsafe { &*context.cast::<Hooks>() };
+            hooks.started.store(true, Ordering::Release);
+            while !hooks.allow.load(Ordering::Acquire) { std::thread::yield_now(); }
+            let pending = unsafe { Arc::from_raw(token as *const Pending) };
+            hooks.completed.fetch_add(1, Ordering::SeqCst);
+            drop(pending);
+        }
+        let releases = Arc::new(AtomicUsize::new(0));
+        // SAFETY: the fake vtable is valid for IUnknown release, the only
+        // operation the test performs on either interface.
+        let pso = unsafe { ID3D12PipelineState::from_raw(fake(&releases)) };
+        let root = unsafe { ID3D12RootSignature::from_raw(fake(&releases)) };
+        let pending = Arc::new(Pending::new(Vec::new(), None));
+        let pipeline = super::super::host::HostPipeline {
+            compute: false, mesh: false, pso, root, stages: Vec::new(),
+            slots: 0, inputs: Vec::new(), rects: false, name: String::new(),
+            state: String::new(), samples: 1, sample_mask: u32::MAX,
+            quad_stage: false, card_name: std::sync::OnceLock::new(),
+        };
+        assert!(pending.made.set(Some(pipeline)).is_ok());
+        let weak = Arc::downgrade(&pending);
+        let hooks = Hooks { allow: AtomicBool::new(false), started: AtomicBool::new(false), completed: AtomicUsize::new(0) };
+        let pool = unsafe { larp_pso_pool_create(std::ptr::from_ref(&hooks).cast_mut().cast(), process, 1) };
+        assert!(!pool.is_null());
+        let guard = Pool { raw: pool, hooks: &hooks };
+        let submit = |epoch: usize| {
+            let raw = Arc::into_raw(Arc::clone(&pending)) as usize;
+            let status = unsafe { larp_pso_pool_submit(pool, raw, epoch, 1) };
+            if status != 1 { drop(unsafe { Arc::from_raw(raw as *const Pending) }); }
+            status
+        };
+        assert_eq!(submit(0), 1);
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !hooks.started.load(Ordering::Acquire) {
+            assert!(Instant::now() < limit, "prototype worker did not start");
+            std::thread::yield_now();
+        }
+        for epoch in 1..=4096 { assert_eq!(submit(epoch), 1); }
+        assert_eq!(submit(4097), 3);
+        drop(submit);
+        drop(pending);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        drop(guard);
+        assert_eq!(hooks.completed.load(Ordering::SeqCst), 4097);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);

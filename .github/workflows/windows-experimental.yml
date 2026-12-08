@@ -53,6 +53,16 @@ jobs:
         run: |
           cargo test --locked -p larp-gpu pipeline::make::tests
           if ($LASTEXITCODE -ne 0) { throw 'PSO queue contract tests failed' }
+          $ErrorActionPreference = 'Continue'
+          $output = (& cargo test --locked -p larp-gpu --features zig-pso-prototype pipeline::make::tests::zig_pso_ffi_real_pending 2>&1 | Out-String)
+          $status = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          Write-Host $output
+          if ($status -ne 0) {
+            $detail = $output.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error::$detail"
+            throw 'Zig PSO Pending ownership test failed'
+          }
       - name: Build Rust CLI baseline
         shell: pwsh
         run: |
