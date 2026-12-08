@@ -93,8 +93,8 @@ fn blockLog2(swizzle: u32) ?u32 {
 fn valid(d: Desc) bool {
     if (blockLog2(d.swizzle) == null or d.dimension > 2) return false;
     if (d.width == 0 or d.width > 16384 or d.height == 0 or d.height > 16384 or d.depth == 0 or d.depth > 16384 or d.mips == 0 or d.mips > 16) return false;
-    if (!std.math.isPowerOfTwo(d.element_bytes) or d.element_bytes > 16 or (d.block != 1 and d.block != 4)) return false;
-    if (!std.math.isPowerOfTwo(d.samples) or d.samples > 8 or (d.samples != 1 and (d.dimension != 1 or d.mips != 1))) return false;
+    if (d.element_bytes == 0 or !std.math.isPowerOfTwo(d.element_bytes) or d.element_bytes > 16 or (d.block != 1 and d.block != 4)) return false;
+    if (d.samples == 0 or !std.math.isPowerOfTwo(d.samples) or d.samples > 8 or (d.samples != 1 and (d.dimension != 1 or d.mips != 1))) return false;
     if (d.dimension == 0 and d.height != 1) return false;
     if (d.dimension == 2) switch (d.swizzle) {
         0, 5, 9, 17, 21, 24...27 => {},

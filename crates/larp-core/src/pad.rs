@@ -26,6 +26,7 @@ pub const VK_DOWN: u8 = 0x28;
 macro_rules! pad_controls {
     ($($control:ident),* $(,)?) => {
         /// A control of a gamepad.
+        #[repr(u32)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum PadControl {
             $($control),*
@@ -65,36 +66,19 @@ pad_controls!(
     RightStickRight,
 );
 
-/// The virtual key that drives `control` on the keyboard's stand-in gamepad;
-/// README lists them.
+// Rust keeps this module's public types and adapts closures; the key and
+// layout algorithms live in src/pad.zig.
+unsafe extern "C" {
+    fn larp_zig_pad_fallback_key(control: u32) -> u8;
+    fn larp_zig_pad_letter_position(letter: u8) -> u32;
+    fn larp_zig_pad_letter_layout(letter: u8, mapped: u32) -> u8;
+}
+
+/// The virtual key that drives `control` on the keyboard's stand-in gamepad.
 #[must_use]
-pub const fn fallback_key(control: PadControl) -> u8 {
-    match control {
-        PadControl::Menu => VK_ESCAPE,
-        PadControl::View => VK_TAB,
-        PadControl::A => VK_RETURN,
-        PadControl::B => VK_BACK,
-        PadControl::X => b'X',
-        PadControl::Y => b'Y',
-        PadControl::Up => VK_UP,
-        PadControl::Down => VK_DOWN,
-        PadControl::Left => VK_LEFT,
-        PadControl::Right => VK_RIGHT,
-        PadControl::LeftShoulder => b'Q',
-        PadControl::RightShoulder => b'E',
-        PadControl::LeftStick => b'F',
-        PadControl::RightStick => b'H',
-        PadControl::LeftTrigger => b'Z',
-        PadControl::RightTrigger => b'C',
-        PadControl::LeftStickUp => b'W',
-        PadControl::LeftStickDown => b'S',
-        PadControl::LeftStickLeft => b'A',
-        PadControl::LeftStickRight => b'D',
-        PadControl::RightStickUp => b'I',
-        PadControl::RightStickDown => b'K',
-        PadControl::RightStickLeft => b'J',
-        PadControl::RightStickRight => b'L',
-    }
+pub fn fallback_key(control: PadControl) -> u8 {
+    // The enum's u32 discriminants are mirrored by the Zig PadControl enum.
+    unsafe { larp_zig_pad_fallback_key(control as u32) }
 }
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1) and the letter a
@@ -124,7 +108,8 @@ pub const LETTER_POSITIONS: [(u32, u8); 17] = [
 /// The scan code of the stand-in pad's letter `vk` on a US layout.
 #[must_use]
 pub fn letter_position(vk: u8) -> Option<u32> {
-    LETTER_POSITIONS.iter().find(|(_, letter)| *letter == vk).map(|&(scan, _)| scan)
+    // Zero is reserved as Zig's "not found" sentinel.
+    match unsafe { larp_zig_pad_letter_position(vk) } { 0 => None, scan => Some(scan) }
 }
 
 /// The key a layout has where the US layout has `letter`, for the letters read by their
@@ -132,9 +117,11 @@ pub fn letter_position(vk: u8) -> Option<u32> {
 /// (`MapVirtualKeyExW`). Any other key, or a place where the layout has no letter: `letter`.
 #[must_use]
 pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
-    match letter_position(letter).map(scan_to_vk) {
-        Some(vk @ 0x41..=0x5A) => vk as u8,
-        _ => letter,
+    // Invoke the Rust callback outside the C boundary, so a panic can unwind
+    // normally; unknown keys never invoke the callback, as before.
+    match letter_position(letter) {
+        Some(scan) => unsafe { larp_zig_pad_letter_layout(letter, scan_to_vk(scan)) },
+        None => letter,
     }
 }
 
@@ -178,5 +165,32 @@ mod tests {
         keys.dedup();
 
         assert_eq!(keys.len(), 24);
+    }
+}
+
+#[cfg(test)]
+mod zig_abi_tests {
+    use super::*;
+
+    #[test]
+    fn exact_fallback_mapping_and_every_byte_position() {
+        let expected = [VK_ESCAPE, VK_TAB, VK_RETURN, VK_BACK, b'X', b'Y', VK_UP, VK_DOWN,
+            VK_LEFT, VK_RIGHT, b'Q', b'E', b'F', b'H', b'Z', b'C', b'W', b'S', b'A', b'D', b'I', b'K', b'J', b'L'];
+        for (&control, &key) in PadControl::ALL.iter().zip(&expected) {
+            assert_eq!(fallback_key(control), key, "{control:?}");
+        }
+        assert_eq!(PadControl::ALL.len(), expected.len());
+        for byte in 0..=u8::MAX {
+            let expected = LETTER_POSITIONS.iter().find(|(_, key)| *key == byte).map(|&(scan, _)| scan);
+            assert_eq!(letter_position(byte), expected, "{byte}");
+            assert_eq!(letter_in_layout(byte, |_| 0x1234), byte);
+        }
+    }
+
+    #[test]
+    fn callback_is_only_invoked_for_mapped_letters_and_can_unwind() {
+        assert_eq!(letter_in_layout(b'M', |_| panic!("unexpected callback")), b'M');
+        let result = std::panic::catch_unwind(|| letter_in_layout(b'Q', |_| panic!("callback panic")));
+        assert!(result.is_err());
     }
 }

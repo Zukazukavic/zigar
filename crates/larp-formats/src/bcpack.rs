@@ -66,28 +66,28 @@ pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
 /// Endpoints and indices of BC1, BC3, BC4 and BC5: small unsigned values,
 /// summed per element modulo the element's width.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Plain {
     ep: [u8; 8],
     ix: [u8; 32],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Bc6Ep {
     /// Endpoint 0 R G B, then endpoints 1-3, left-aligned and biased.
     e: [[u16; 3]; 4],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Bc6Ix {
     mode: u8,
     ix: [i16; 16],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Bc7Ep {
     ctrl: u16,
     /// Per subset: R0 R1 G0 G1 B0 B1 A0 A1, left-aligned.
@@ -95,7 +95,7 @@ struct Bc7Ep {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Bc7Ix {
     bits: [u8; 2],
     ix: [[i16; 16]; 2],
@@ -149,6 +149,196 @@ impl Reader<'_> {
     }
 }
 
+// Read and validate the static rANS frequencies and construct lookup tables.
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn rust_models(r: &mut Reader<'_>, freq: &mut [[u32; BUCKETS]; MODELS],
+    start: &mut [[u32; BUCKETS + 1]; MODELS], bucket: &mut [[u8; 256]; MODELS],
+    recip: &mut [[u64; BUCKETS]; MODELS]) -> Result<(), Error> {
+    for m in 0..MODELS {
+        for f in &mut freq[m] {
+            *f = u32::from(r.u16());
+        }
+        // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
+        let used = m / 16 + 2;
+        let mut at = 0u32;
+        for b in 0..used {
+            if freq[m][b] == 0 {
+                return Err(Error("a model has an empty bucket"));
+            }
+            start[m][b] = at;
+            recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
+            at += freq[m][b] << b.saturating_sub(1);
+        }
+        if at != 1 << 16 {
+            return Err(Error("a model does not tile 65536"));
+        }
+        start[m][used..].fill(1 << 16);
+        for (window, b) in bucket[m].iter_mut().enumerate() {
+            let first = (window as u32) << 8;
+            *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigModelOutput {
+    freq: *mut [[u32; BUCKETS]; MODELS],
+    start: *mut [[u32; BUCKETS + 1]; MODELS],
+    bucket: *mut [[u8; 256]; MODELS],
+    recip: *mut [[u64; BUCKETS]; MODELS],
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_models(r: &mut Reader<'_>, freq: &mut [[u32; BUCKETS]; MODELS],
+    start: &mut [[u32; BUCKETS + 1]; MODELS], bucket: &mut [[u8; 256]; MODELS],
+    recip: &mut [[u64; BUCKETS]; MODELS]) -> Result<(), Error> {
+    const SIZE: usize = MODELS * BUCKETS * 2;
+    let bytes = r.0.get(..SIZE).ok_or(Error("table file has the wrong size"))?;
+    let out = ZigModelOutput { freq, start, bucket, recip };
+    // Buffers are valid, disjoint, and C-layout arrays of exactly the sizes above.
+    match unsafe { larp_zig_bcpack_models(bytes.as_ptr(), bytes.len(), &out) } {
+        1 => { r.0 = &r.0[SIZE..]; Ok(()) },
+        2 => Err(Error("a model has an empty bucket")),
+        3 => Err(Error("a model does not tile 65536")),
+        _ => Err(Error("table file has the wrong size")),
+    }
+}
+
+struct Sections {
+    rank1: [u8; 256], rank3a: [u8; 64], rank3c: [u8; 256], rank4: [u8; 64], rank5: [u8; 64],
+    ctrl7: [u16; 512], bc1: Vec<Plain>, bc3: Vec<Plain>, bc4: Vec<Plain>, bc5: Vec<Plain>,
+    bc6: Vec<(Bc6Ep, Bc6Ix)>, bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    #[cfg(feature = "zig-texture")] zig_bc6: Vec<ZigBc6Entry>,
+    #[cfg(feature = "zig-texture")] zig_bc7: Vec<ZigBc7Entry>,
+}
+
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn rust_sections(r: &mut Reader<'_>, old_bc7: bool) -> Sections {
+    let rank1 = r.bytes();
+    let rank3a = r.bytes();
+    let rank3c = r.bytes();
+    let rank4 = r.bytes();
+    let rank5 = r.bytes();
+    let mut ctrl7 = [0u16; 512];
+    for c in &mut ctrl7 {
+        *c = r.u16();
+    }
+    let mut plain = |ep: usize, ix: usize| {
+        (0..DICTIONARY)
+            .map(|_| {
+                let mut p = Plain::default();
+                for v in &mut p.ep[..ep] {
+                    *v = r.u8();
+                }
+                for v in &mut p.ix[..ix] {
+                    *v = r.u8();
+                }
+                p
+            })
+            .collect::<Vec<_>>()
+    };
+    let bc1 = plain(6, 16);
+    let bc3 = plain(8, 32);
+    let bc4 = plain(2, 16);
+    let bc5 = plain(4, 32);
+    let bc6: Vec<(Bc6Ep, Bc6Ix)> = (0..DICTIONARY)
+        .map(|_| {
+            // The endpoint entry's mode byte plays no part in decoding.
+            r.u8();
+            let mut ep = Bc6Ep::default();
+            for v in ep.e.as_flattened_mut() {
+                *v = r.u16();
+            }
+            let mut ix = Bc6Ix {
+                mode: r.u8(),
+                ..Default::default()
+            };
+            for v in &mut ix.ix {
+                *v = r.u16() as i16;
+            }
+            (ep, ix)
+        })
+        .collect();
+    let bc7: Vec<(Bc7Ep, Bc7Ix)> = (0..DICTIONARY)
+        .map(|_| {
+            let mut ep = Bc7Ep {
+                ctrl: r.u16(),
+                ..Default::default()
+            };
+            for v in ep.rows.as_flattened_mut() {
+                *v = r.u16();
+            }
+            let mut ix = Bc7Ix {
+                bits: [r.u8(), r.u8()],
+                ..Default::default()
+            };
+            // The 32 index slots follow the widths. The first word holds
+            // the widths again in all entries but the first, yet the
+            // console's decoder (GDK BCPack.dll, compared byte for byte on
+            // the title's streams) takes it as pixel 0's index: read the
+            // old way, the stored indices land one pixel early and BC7
+            // blocks built from the dictionary come out wrong. The last
+            // word spills into set 1, which no entry uses (0 bits).
+            if old_bc7 {
+                // The reading before the fix: skip the word, 31 indices.
+                r.u16();
+                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                    *v = r.u16() as i16;
+                }
+            } else {
+                for v in ix.ix.as_flattened_mut() {
+                    *v = r.u16() as i16;
+                }
+            }
+            (ep, ix)
+        })
+        .collect();
+    #[cfg(feature = "zig-texture")]
+    let zig_bc6 = bc6.iter().map(|&(ep, ix)| ZigBc6Entry { ep, ix }).collect();
+    #[cfg(feature = "zig-texture")]
+    let zig_bc7 = bc7.iter().map(|&(ep, ix)| ZigBc7Entry { ep, ix }).collect();
+    Sections { rank1, rank3a, rank3c, rank4, rank5, ctrl7, bc1, bc3, bc4, bc5, bc6, bc7,
+        #[cfg(feature = "zig-texture")] zig_bc6, #[cfg(feature = "zig-texture")] zig_bc7 }
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigSections {
+    rank1: *mut [u8; 256], rank3a: *mut [u8; 64], rank3c: *mut [u8; 256],
+    rank4: *mut [u8; 64], rank5: *mut [u8; 64], ctrl7: *mut [u16; 512],
+    bc1: *mut [Plain; DICTIONARY], bc3: *mut [Plain; DICTIONARY],
+    bc4: *mut [Plain; DICTIONARY], bc5: *mut [Plain; DICTIONARY],
+    bc6: *mut [ZigBc6Entry; DICTIONARY], bc7: *mut [ZigBc7Entry; DICTIONARY],
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_sections(r: &mut Reader<'_>, old_bc7: bool) -> Result<Sections, Error> {
+    const SIZE: usize = TABLES_SIZE - MODELS * BUCKETS * 2;
+    let bytes = r.0.get(..SIZE).ok_or(Error("table file has the wrong size"))?;
+    let mut rank1 = [0; 256]; let mut rank3a = [0; 64]; let mut rank3c = [0; 256];
+    let mut rank4 = [0; 64]; let mut rank5 = [0; 64]; let mut ctrl7 = [0; 512];
+    let mut bc1 = vec![Plain::default(); DICTIONARY]; let mut bc3 = bc1.clone();
+    let mut bc4 = bc1.clone(); let mut bc5 = bc1.clone();
+    let mut zig_bc6 = vec![ZigBc6Entry { ep: Bc6Ep::default(), ix: Bc6Ix::default() }; DICTIONARY];
+    let mut zig_bc7 = vec![ZigBc7Entry { ep: Bc7Ep::default(), ix: Bc7Ix::default() }; DICTIONARY];
+    let output = ZigSections { rank1: &mut rank1, rank3a: &mut rank3a, rank3c: &mut rank3c,
+        rank4: &mut rank4, rank5: &mut rank5, ctrl7: &mut ctrl7,
+        bc1: bc1.as_mut_ptr().cast(), bc3: bc3.as_mut_ptr().cast(),
+        bc4: bc4.as_mut_ptr().cast(), bc5: bc5.as_mut_ptr().cast(),
+        bc6: zig_bc6.as_mut_ptr().cast(), bc7: zig_bc7.as_mut_ptr().cast() };
+    // All output arrays have exactly DICTIONARY initialized, disjoint entries.
+    if unsafe { larp_zig_bcpack_sections(bytes.as_ptr(), bytes.len(), old_bc7, &output) } == 0 {
+        return Err(Error("table file has the wrong size"));
+    }
+    r.0 = &r.0[SIZE..];
+    let bc6 = zig_bc6.iter().map(|entry| (entry.ep, entry.ix)).collect();
+    let bc7 = zig_bc7.iter().map(|entry| (entry.ep, entry.ix)).collect();
+    Ok(Sections { rank1, rank3a, rank3c, rank4, rank5, ctrl7, bc1, bc3, bc4, bc5,
+        bc6, bc7, zig_bc6, zig_bc7 })
+}
+
 impl Tables {
     /// The tables larp ships with.
     pub fn builtin() -> Result<Tables, Error> {
@@ -177,136 +367,29 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
-        for m in 0..MODELS {
-            for f in &mut freq[m] {
-                *f = u32::from(r.u16());
-            }
-            // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
-            let used = m / 16 + 2;
-            let mut at = 0u32;
-            for b in 0..used {
-                if freq[m][b] == 0 {
-                    return Err(Error("a model has an empty bucket"));
-                }
-                start[m][b] = at;
-                recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
-                at += freq[m][b] << b.saturating_sub(1);
-            }
-            if at != 1 << 16 {
-                return Err(Error("a model does not tile 65536"));
-            }
-            start[m][used..].fill(1 << 16);
-            for (window, b) in bucket[m].iter_mut().enumerate() {
-                let first = (window as u32) << 8;
-                *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
-            }
-        }
+        #[cfg(feature = "zig-texture")]
+        zig_models(&mut r, &mut freq, &mut start, &mut bucket, &mut recip)?;
+        #[cfg(not(feature = "zig-texture"))]
+        rust_models(&mut r, &mut freq, &mut start, &mut bucket, &mut recip)?;
         let models = avx2::models(&freq, &start);
-        let rank1 = r.bytes();
-        let rank3a = r.bytes();
-        let rank3c = r.bytes();
-        let rank4 = r.bytes();
-        let rank5 = r.bytes();
-        let mut ctrl7 = [0u16; 512];
-        for c in &mut ctrl7 {
-            *c = r.u16();
-        }
-        let mut plain = |ep: usize, ix: usize| {
-            (0..DICTIONARY)
-                .map(|_| {
-                    let mut p = Plain::default();
-                    for v in &mut p.ep[..ep] {
-                        *v = r.u8();
-                    }
-                    for v in &mut p.ix[..ix] {
-                        *v = r.u8();
-                    }
-                    p
-                })
-                .collect::<Vec<_>>()
-        };
-        let bc1 = plain(6, 16);
-        let bc3 = plain(8, 32);
-        let bc4 = plain(2, 16);
-        let bc5 = plain(4, 32);
-        let bc6: Vec<(Bc6Ep, Bc6Ix)> = (0..DICTIONARY)
-            .map(|_| {
-                // The endpoint entry's mode byte plays no part in decoding.
-                r.u8();
-                let mut ep = Bc6Ep::default();
-                for v in ep.e.as_flattened_mut() {
-                    *v = r.u16();
-                }
-                let mut ix = Bc6Ix {
-                    mode: r.u8(),
-                    ..Default::default()
-                };
-                for v in &mut ix.ix {
-                    *v = r.u16() as i16;
-                }
-                (ep, ix)
-            })
-            .collect();
-        let bc7: Vec<(Bc7Ep, Bc7Ix)> = (0..DICTIONARY)
-            .map(|_| {
-                let mut ep = Bc7Ep {
-                    ctrl: r.u16(),
-                    ..Default::default()
-                };
-                for v in ep.rows.as_flattened_mut() {
-                    *v = r.u16();
-                }
-                let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
-                    ..Default::default()
-                };
-                // The 32 index slots follow the widths. The first word holds
-                // the widths again in all entries but the first, yet the
-                // console's decoder (GDK BCPack.dll, compared byte for byte on
-                // the title's streams) takes it as pixel 0's index: read the
-                // old way, the stored indices land one pixel early and BC7
-                // blocks built from the dictionary come out wrong. The last
-                // word spills into set 1, which no entry uses (0 bits).
-                if old_bc7 {
-                    // The reading before the fix: skip the word, 31 indices.
-                    r.u16();
-                    for v in &mut ix.ix.as_flattened_mut()[..31] {
-                        *v = r.u16() as i16;
-                    }
-                } else {
-                    for v in ix.ix.as_flattened_mut() {
-                        *v = r.u16() as i16;
-                    }
-                }
-                (ep, ix)
-            })
-            .collect();
         #[cfg(feature = "zig-texture")]
-        let zig_bc6 = bc6.iter().map(|&(ep, ix)| ZigBc6Entry { ep, ix }).collect();
-        #[cfg(feature = "zig-texture")]
-        let zig_bc7 = bc7.iter().map(|&(ep, ix)| ZigBc7Entry { ep, ix }).collect();
+        let sections = zig_sections(&mut r, old_bc7)?;
+        #[cfg(not(feature = "zig-texture"))]
+        let sections = rust_sections(&mut r, old_bc7);
         Ok(Tables {
             freq,
             start,
             bucket,
             recip,
             models,
-            rank1,
-            rank3a,
-            rank3c,
-            rank4,
-            rank5,
-            ctrl7,
-            bc1,
-            bc3,
-            bc4,
-            bc5,
-            bc6,
-            bc7,
+            rank1: sections.rank1, rank3a: sections.rank3a, rank3c: sections.rank3c,
+            rank4: sections.rank4, rank5: sections.rank5, ctrl7: sections.ctrl7,
+            bc1: sections.bc1, bc3: sections.bc3, bc4: sections.bc4, bc5: sections.bc5,
+            bc6: sections.bc6, bc7: sections.bc7,
             #[cfg(feature = "zig-texture")]
-            zig_bc6,
+            zig_bc6: sections.zig_bc6,
             #[cfg(feature = "zig-texture")]
-            zig_bc7,
+            zig_bc7: sections.zig_bc7,
         })
     }
 }
@@ -404,6 +487,7 @@ fn zig_lanes(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], r
 
 #[cfg(feature = "zig-texture")]
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ZigBc7Entry { ep: Bc7Ep, ix: Bc7Ix }
 
 #[cfg(feature = "zig-texture")]
@@ -422,6 +506,7 @@ fn zig_bc7(records: &[u8], out: &mut [u8], tables: &Tables) -> bool {
 
 #[cfg(feature = "zig-texture")]
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ZigBc6Entry { ep: Bc6Ep, ix: Bc6Ix }
 
 #[cfg(feature = "zig-texture")]
@@ -442,6 +527,8 @@ fn zig_bc6(records: &[u8], out: &mut [u8], tables: &Tables) -> bool {
 
 #[cfg(feature = "zig-texture")]
 unsafe extern "C" {
+    fn larp_zig_bcpack_sections(bytes: *const u8, len: usize, old_bc7: bool, output: *const ZigSections) -> u8;
+    fn larp_zig_bcpack_models(bytes: *const u8, len: usize, output: *const ZigModelOutput) -> u8;
     fn larp_zig_bcpack_bc7(records: *const u8, records_len: usize, out: *mut u8, out_len: usize,
         dictionary: *const ZigBc7Entry, dictionary_len: usize, controls: *const [u16; 512],
         anchors: *const ZigBc7Anchors) -> u8;
@@ -1795,6 +1882,63 @@ mod tests {
             let mut invalid = records.concat();
             invalid[30] = 1;
             assert!(!zig_bc7(&invalid, &mut actual, &t));
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_sections_match_rust_for_both_bc7_dictionary_modes() {
+        for mut bytes in [BUILTIN.to_vec(), tables(), vec![0; TABLES_SIZE], vec![0xff; TABLES_SIZE]] {
+            for old in [false, true] {
+                let content = &bytes[MODELS * BUCKETS * 2..];
+                let mut rust_reader = Reader(content);
+                let mut zig_reader = Reader(content);
+                let a = rust_sections(&mut rust_reader, old);
+                let b = zig_sections(&mut zig_reader, old).unwrap();
+                assert_eq!(a.rank1, b.rank1); assert_eq!(a.rank3a, b.rank3a); assert_eq!(a.rank3c, b.rank3c);
+                assert_eq!(a.rank4, b.rank4); assert_eq!(a.rank5, b.rank5); assert_eq!(a.ctrl7, b.ctrl7);
+                assert_eq!(a.bc1, b.bc1); assert_eq!(a.bc3, b.bc3); assert_eq!(a.bc4, b.bc4); assert_eq!(a.bc5, b.bc5);
+                assert_eq!(a.bc6, b.bc6); assert_eq!(a.bc7, b.bc7);
+                assert_eq!(rust_reader.0.len(), 0); assert_eq!(zig_reader.0.len(), 0);
+                assert!(zig_sections(&mut Reader(&content[..content.len() - 1]), old).is_err());
+            }
+            bytes.clear();
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_model_tables_match_original_and_reject_bad_models() {
+        for original in [tables(), BUILTIN.to_vec()] {
+            let mut variants = vec![original.clone()];
+            let mut empty = original.clone();
+            empty[0..2].fill(0);
+            variants.push(empty);
+            let mut not_tiled = original.clone();
+            not_tiled[0] ^= 1;
+            variants.push(not_tiled);
+            for model in [0, 1, 15, 16, 47, 64, 95, 127] {
+                let mut changed = original.clone();
+                let at = model * BUCKETS * 2;
+                changed[at] ^= 0x40;
+                variants.push(changed);
+            }
+            for bytes in variants {
+                let mut f1 = [[0; BUCKETS]; MODELS];
+                let mut f2 = f1;
+                let mut s1 = [[0; BUCKETS + 1]; MODELS];
+                let mut s2 = s1;
+                let mut b1 = Box::new([[0; 256]; MODELS]);
+                let mut b2 = b1.clone();
+                let mut r1 = [[0; BUCKETS]; MODELS];
+                let mut r2 = r1;
+                let a = rust_models(&mut Reader(&bytes), &mut f1, &mut s1, &mut b1, &mut r1);
+                let b = zig_models(&mut Reader(&bytes), &mut f2, &mut s2, &mut b2, &mut r2);
+                assert_eq!(a, b);
+                if a.is_ok() {
+                    assert_eq!(f1, f2); assert_eq!(s1, s2); assert_eq!(b1, b2); assert_eq!(r1, r2);
+                }
+            }
         }
     }
 

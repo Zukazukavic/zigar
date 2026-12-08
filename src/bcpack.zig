@@ -197,3 +197,145 @@ test "zero BC1 block and invalid size" {
     try std.testing.expectError(error.InvalidInput, decode(1, record[0..11], &out, &dict, ranks));
     try std.testing.expectEqualSlices(u8, &([_]u8{9} ** 8), &out);
 }
+
+/// The model tables built from the BCPack table file's frequency prefix.
+/// Arrays are owned and initialized by the caller and have C-compatible
+/// row-major layouts; the generated tables match Rust's scalar/AVX2 paths.
+pub const ModelOutput = extern struct {
+    freq: *[128][9]u32,
+    start: *[128][10]u32,
+    bucket: *[128][256]u8,
+    recip: *[128][9]u64,
+};
+const ModelError = error{ WrongSize, EmptyBucket, DoesNotTile };
+fn buildModels(bytes: []const u8, out: ModelOutput) ModelError!void {
+    if (bytes.len != 128 * 9 * 2) return error.WrongSize;
+    for (0..128) |m| {
+        for (0..9) |b| {
+            const offset = (m * 9 + b) * 2;
+            out.freq[m][b] = @as(u32, bytes[offset]) | (@as(u32, bytes[offset + 1]) << 8);
+            out.start[m][b] = 0;
+            out.recip[m][b] = 0;
+        }
+        out.start[m][9] = 0;
+        const used = m / 16 + 2;
+        var at: u32 = 0;
+        for (0..used) |b| {
+            const f = out.freq[m][b];
+            if (f == 0) return error.EmptyBucket;
+            out.start[m][b] = at;
+            out.recip[m][b] = ((@as(u64, 1) << 32) + f - 1) / f;
+            at += f << @intCast(if (b > 0) b - 1 else 0);
+        }
+        if (at != 1 << 16) return error.DoesNotTile;
+        for (used..10) |b| out.start[m][b] = 1 << 16;
+        for (0..256) |window| {
+            const first: u32 = @as(u32, @intCast(window)) << 8;
+            var count: u8 = 0;
+            for (out.start[m][1..]) |start| {
+                if (start <= first) count += 1;
+            }
+            out.bucket[m][window] = count;
+        }
+    }
+}
+
+/// 1 success; 2 an empty used bucket; 3 model does not tile 65536; 0 size.
+export fn larp_zig_bcpack_models(bytes: [*]const u8, len: usize, out: *const ModelOutput) callconv(.C) u8 {
+    buildModels(bytes[0..len], out.*) catch |err| return switch (err) {
+        error.WrongSize => 0,
+        error.EmptyBucket => 2,
+        error.DoesNotTile => 3,
+    };
+    return 1;
+}
+
+const bc6 = @import("bcpack_bc6.zig");
+const bc7 = @import("bcpack_bc7.zig");
+const dictionary_count = 255;
+const sections_size = 256 + 64 + 256 + 64 + 64 + 512 * 2 + dictionary_count * (22 + 40 + 18 + 36 + 58 + 116);
+
+/// All table-file sections after the model frequencies. Each pointer refers
+/// to a caller-owned initialized array of its specified static size.
+pub const SectionOutput = extern struct {
+    rank1: *[256]u8,
+    rank3a: *[64]u8,
+    rank3c: *[256]u8,
+    rank4: *[64]u8,
+    rank5: *[64]u8,
+    ctrl7: *[512]u16,
+    bc1: *[dictionary_count]Plain,
+    bc3: *[dictionary_count]Plain,
+    bc4: *[dictionary_count]Plain,
+    bc5: *[dictionary_count]Plain,
+    bc6: *[dictionary_count]bc6.Entry,
+    bc7: *[dictionary_count]bc7.Entry,
+};
+const Cursor = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+    fn byte(self: *Cursor) u8 {
+        const v = self.bytes[self.pos];
+        self.pos += 1;
+        return v;
+    }
+    fn word(self: *Cursor) u16 {
+        const a: u16 = self.byte();
+        return a | (@as(u16, self.byte()) << 8);
+    }
+    fn copy(self: *Cursor, dst: []u8) void {
+        @memcpy(dst, self.bytes[self.pos..][0..dst.len]);
+        self.pos += dst.len;
+    }
+};
+fn readPlain(r: *Cursor, output: *[dictionary_count]Plain, ep_len: usize, ix_len: usize) void {
+    for (output) |*entry| {
+        entry.* = zero;
+        r.copy(entry.ep[0..ep_len]);
+        r.copy(entry.ix[0..ix_len]);
+    }
+}
+fn readSections(bytes: []const u8, old_bc7: bool, output: SectionOutput) error{InvalidSize}!void {
+    if (bytes.len != sections_size) return error.InvalidSize;
+    var r = Cursor{ .bytes = bytes };
+    r.copy(output.rank1);
+    r.copy(output.rank3a);
+    r.copy(output.rank3c);
+    r.copy(output.rank4);
+    r.copy(output.rank5);
+    for (output.ctrl7) |*control| control.* = r.word();
+    readPlain(&r, output.bc1, 6, 16);
+    readPlain(&r, output.bc3, 8, 32);
+    readPlain(&r, output.bc4, 2, 16);
+    readPlain(&r, output.bc5, 4, 32);
+    for (output.bc6) |*entry| {
+        _ = r.byte(); // Endpoint dictionary mode is not used by decoding.
+        for (&entry.ep.e) |*row| for (row) |*v| {
+            v.* = r.word();
+        };
+        entry.ix.mode = r.byte();
+        for (&entry.ix.ix) |*v| v.* = @bitCast(r.word());
+    }
+    for (output.bc7) |*entry| {
+        entry.ep.ctrl = r.word();
+        for (&entry.ep.rows) |*row| for (row) |*v| {
+            v.* = r.word();
+        };
+        entry.ix.bits = .{ r.byte(), r.byte() };
+        entry.ix.ix = [_][16]i16{[_]i16{0} ** 16} ** 2;
+        if (old_bc7) {
+            _ = r.word();
+            for (0..31) |k| entry.ix.ix[k / 16][k % 16] = @bitCast(r.word());
+        } else {
+            for (&entry.ix.ix) |*row| for (row) |*v| {
+                v.* = @bitCast(r.word());
+            };
+        }
+    }
+    std.debug.assert(r.pos == sections_size);
+}
+
+export fn larp_zig_bcpack_sections(bytes: [*]const u8, len: usize, old_bc7: bool, output: *const SectionOutput) callconv(.C) u8 {
+    readSections(bytes[0..len], old_bc7, output.*) catch return 0;
+    return 1;
+}

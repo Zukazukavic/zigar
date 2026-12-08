@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=../../src/texture_copy.zig");
+    println!("cargo:rerun-if-changed=../../src/texture.zig");
     println!("cargo:rerun-if-changed=../../src/texture_layout.zig");
     println!("cargo:rerun-if-changed=../../src/bcpack.zig");
     println!("cargo:rerun-if-changed=../../src/bcpack_lanes.zig");
@@ -18,7 +18,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     let lib = out.join(if target.contains("windows") { "larp_zig_texture.lib" } else { "liblarp_zig_texture.a" });
     let zig = env::var_os("ZIG").unwrap_or_else(|| "zig".into());
-    let status = Command::new(zig).arg("build-lib").arg("../../src/texture_copy.zig")
+    let status = Command::new(zig).arg("build-lib").arg("../../src/texture.zig")
         .args(["-O", "ReleaseFast", "-target", zig_target])
         .args(if target.contains("linux") { &["-fPIC"][..] } else { &[][..] })
         .arg(format!("-femit-bin={}", lib.display()))

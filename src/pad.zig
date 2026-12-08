@@ -136,3 +136,19 @@ test "all controls have distinct expected fallback keys" {
         seen[key] = true;
     }
 }
+
+/// C ABI: Rust's PadControl discriminants follow this enum's declaration order.
+export fn larp_zig_pad_fallback_key(control: u32) callconv(.C) u8 {
+    if (control >= @typeInfo(PadControl).@"enum".fields.len) return 0;
+    return fallbackKey(@enumFromInt(control));
+}
+
+/// Zero means no physical-position mapping; all valid scan codes are nonzero.
+export fn larp_zig_pad_letter_position(letter: u8) callconv(.C) u32 {
+    return letterPosition(letter) orelse 0;
+}
+
+/// Apply a layout mapping already obtained by the host through its callback.
+export fn larp_zig_pad_letter_layout(letter: u8, mapped: u32) callconv(.C) u8 {
+    return if (mapped >= 'A' and mapped <= 'Z') @intCast(mapped) else letter;
+}
