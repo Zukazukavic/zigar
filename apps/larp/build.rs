@@ -34,6 +34,25 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../src/frontend.zig");
+    println!("cargo:rerun-if-env-changed=ZIG");
+    if std::env::var_os("CARGO_FEATURE_ZIG_TEXTURE").is_some() {
+        let target = std::env::var("TARGET").expect("Cargo TARGET");
+        let zig_target = match target.as_str() {
+            "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
+            "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu",
+            _ => panic!("zig-texture does not support target {target}"),
+        };
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+        let lib = out.join(if target.contains("windows") { "larp_zig_frontend.lib" } else { "liblarp_zig_frontend.a" });
+        let mut command = Command::new(std::env::var_os("ZIG").unwrap_or_else(|| "zig".into()));
+        command.args(["build-lib", "../../src/frontend.zig", "-O", "ReleaseFast", "-target", zig_target]);
+        if target.contains("linux") { command.arg("-fPIC"); }
+        let status = command.arg(format!("-femit-bin={}", lib.display())).status().expect("could not run Zig");
+        assert!(status.success(), "Zig frontend library failed to compile");
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=larp_zig_frontend");
+    }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");

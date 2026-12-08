@@ -17,4 +17,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(texture_tests).step);
+    const frontend_tests = b.addTest(.{
+        .root_source_file = b.path("src/frontend.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(frontend_tests).step);
 }
