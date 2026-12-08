@@ -197,3 +197,55 @@ test "zero BC1 block and invalid size" {
     try std.testing.expectError(error.InvalidInput, decode(1, record[0..11], &out, &dict, ranks));
     try std.testing.expectEqualSlices(u8, &([_]u8{9} ** 8), &out);
 }
+
+/// The model tables built from the BCPack table file's frequency prefix.
+/// Arrays are owned and initialized by the caller and have C-compatible
+/// row-major layouts; the generated tables match Rust's scalar/AVX2 paths.
+pub const ModelOutput = extern struct {
+    freq: *[128][9]u32,
+    start: *[128][10]u32,
+    bucket: *[128][256]u8,
+    recip: *[128][9]u64,
+};
+const ModelError = error{ WrongSize, EmptyBucket, DoesNotTile };
+fn buildModels(bytes: []const u8, out: ModelOutput) ModelError!void {
+    if (bytes.len != 128 * 9 * 2) return error.WrongSize;
+    for (0..128) |m| {
+        for (0..9) |b| {
+            const offset = (m * 9 + b) * 2;
+            out.freq[m][b] = @as(u32, bytes[offset]) | (@as(u32, bytes[offset + 1]) << 8);
+            out.start[m][b] = 0;
+            out.recip[m][b] = 0;
+        }
+        out.start[m][9] = 0;
+        const used = m / 16 + 2;
+        var at: u32 = 0;
+        for (0..used) |b| {
+            const f = out.freq[m][b];
+            if (f == 0) return error.EmptyBucket;
+            out.start[m][b] = at;
+            out.recip[m][b] = ((@as(u64, 1) << 32) + f - 1) / f;
+            at += f << @intCast(if (b > 0) b - 1 else 0);
+        }
+        if (at != 1 << 16) return error.DoesNotTile;
+        for (used..10) |b| out.start[m][b] = 1 << 16;
+        for (0..256) |window| {
+            const first: u32 = @as(u32, @intCast(window)) << 8;
+            var count: u8 = 0;
+            for (out.start[m][1..]) |start| {
+                if (start <= first) count += 1;
+            }
+            out.bucket[m][window] = count;
+        }
+    }
+}
+
+/// 1 success; 2 an empty used bucket; 3 model does not tile 65536; 0 size.
+export fn larp_zig_bcpack_models(bytes: [*]const u8, len: usize, out: *const ModelOutput) callconv(.C) u8 {
+    buildModels(bytes[0..len], out.*) catch |err| return switch (err) {
+        error.WrongSize => 0,
+        error.EmptyBucket => 2,
+        error.DoesNotTile => 3,
+    };
+    return 1;
+}

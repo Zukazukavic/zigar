@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run ported module tests");
     test_step.dependOn(&run_tests.step);
     const texture_tests = b.addTest(.{
-        .root_source_file = b.path("src/texture_copy.zig"),
+        .root_source_file = b.path("src/texture.zig"),
         .target = target,
         .optimize = optimize,
     });

@@ -149,6 +149,63 @@ impl Reader<'_> {
     }
 }
 
+// Read and validate the static rANS frequencies and construct lookup tables.
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn rust_models(r: &mut Reader<'_>, freq: &mut [[u32; BUCKETS]; MODELS],
+    start: &mut [[u32; BUCKETS + 1]; MODELS], bucket: &mut [[u8; 256]; MODELS],
+    recip: &mut [[u64; BUCKETS]; MODELS]) -> Result<(), Error> {
+    for m in 0..MODELS {
+        for f in &mut freq[m] {
+            *f = u32::from(r.u16());
+        }
+        // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
+        let used = m / 16 + 2;
+        let mut at = 0u32;
+        for b in 0..used {
+            if freq[m][b] == 0 {
+                return Err(Error("a model has an empty bucket"));
+            }
+            start[m][b] = at;
+            recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
+            at += freq[m][b] << b.saturating_sub(1);
+        }
+        if at != 1 << 16 {
+            return Err(Error("a model does not tile 65536"));
+        }
+        start[m][used..].fill(1 << 16);
+        for (window, b) in bucket[m].iter_mut().enumerate() {
+            let first = (window as u32) << 8;
+            *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigModelOutput {
+    freq: *mut [[u32; BUCKETS]; MODELS],
+    start: *mut [[u32; BUCKETS + 1]; MODELS],
+    bucket: *mut [[u8; 256]; MODELS],
+    recip: *mut [[u64; BUCKETS]; MODELS],
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_models(r: &mut Reader<'_>, freq: &mut [[u32; BUCKETS]; MODELS],
+    start: &mut [[u32; BUCKETS + 1]; MODELS], bucket: &mut [[u8; 256]; MODELS],
+    recip: &mut [[u64; BUCKETS]; MODELS]) -> Result<(), Error> {
+    const SIZE: usize = MODELS * BUCKETS * 2;
+    let bytes = r.0.get(..SIZE).ok_or(Error("table file has the wrong size"))?;
+    let out = ZigModelOutput { freq, start, bucket, recip };
+    // Buffers are valid, disjoint, and C-layout arrays of exactly the sizes above.
+    match unsafe { larp_zig_bcpack_models(bytes.as_ptr(), bytes.len(), &out) } {
+        1 => { r.0 = &r.0[SIZE..]; Ok(()) },
+        2 => Err(Error("a model has an empty bucket")),
+        3 => Err(Error("a model does not tile 65536")),
+        _ => Err(Error("table file has the wrong size")),
+    }
+}
+
 impl Tables {
     /// The tables larp ships with.
     pub fn builtin() -> Result<Tables, Error> {
@@ -177,30 +234,10 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
-        for m in 0..MODELS {
-            for f in &mut freq[m] {
-                *f = u32::from(r.u16());
-            }
-            // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
-            let used = m / 16 + 2;
-            let mut at = 0u32;
-            for b in 0..used {
-                if freq[m][b] == 0 {
-                    return Err(Error("a model has an empty bucket"));
-                }
-                start[m][b] = at;
-                recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
-                at += freq[m][b] << b.saturating_sub(1);
-            }
-            if at != 1 << 16 {
-                return Err(Error("a model does not tile 65536"));
-            }
-            start[m][used..].fill(1 << 16);
-            for (window, b) in bucket[m].iter_mut().enumerate() {
-                let first = (window as u32) << 8;
-                *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
-            }
-        }
+        #[cfg(feature = "zig-texture")]
+        zig_models(&mut r, &mut freq, &mut start, &mut bucket, &mut recip)?;
+        #[cfg(not(feature = "zig-texture"))]
+        rust_models(&mut r, &mut freq, &mut start, &mut bucket, &mut recip)?;
         let models = avx2::models(&freq, &start);
         let rank1 = r.bytes();
         let rank3a = r.bytes();
@@ -442,6 +479,7 @@ fn zig_bc6(records: &[u8], out: &mut [u8], tables: &Tables) -> bool {
 
 #[cfg(feature = "zig-texture")]
 unsafe extern "C" {
+    fn larp_zig_bcpack_models(bytes: *const u8, len: usize, output: *const ZigModelOutput) -> u8;
     fn larp_zig_bcpack_bc7(records: *const u8, records_len: usize, out: *mut u8, out_len: usize,
         dictionary: *const ZigBc7Entry, dictionary_len: usize, controls: *const [u16; 512],
         anchors: *const ZigBc7Anchors) -> u8;
@@ -1795,6 +1833,42 @@ mod tests {
             let mut invalid = records.concat();
             invalid[30] = 1;
             assert!(!zig_bc7(&invalid, &mut actual, &t));
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_model_tables_match_original_and_reject_bad_models() {
+        for original in [tables(), BUILTIN.to_vec()] {
+            let mut variants = vec![original.clone()];
+            let mut empty = original.clone();
+            empty[0..2].fill(0);
+            variants.push(empty);
+            let mut not_tiled = original.clone();
+            not_tiled[0] ^= 1;
+            variants.push(not_tiled);
+            for model in [0, 1, 15, 16, 47, 64, 95, 127] {
+                let mut changed = original.clone();
+                let at = model * BUCKETS * 2;
+                changed[at] ^= 0x40;
+                variants.push(changed);
+            }
+            for bytes in variants {
+                let mut f1 = [[0; BUCKETS]; MODELS];
+                let mut f2 = f1;
+                let mut s1 = [[0; BUCKETS + 1]; MODELS];
+                let mut s2 = s1;
+                let mut b1 = Box::new([[0; 256]; MODELS]);
+                let mut b2 = b1.clone();
+                let mut r1 = [[0; BUCKETS]; MODELS];
+                let mut r2 = r1;
+                let a = rust_models(&mut Reader(&bytes), &mut f1, &mut s1, &mut b1, &mut r1);
+                let b = zig_models(&mut Reader(&bytes), &mut f2, &mut s2, &mut b2, &mut r2);
+                assert_eq!(a, b);
+                if a.is_ok() {
+                    assert_eq!(f1, f2); assert_eq!(s1, s2); assert_eq!(b1, b2); assert_eq!(r1, r2);
+                }
+            }
         }
     }
 

@@ -211,6 +211,14 @@ const MICRO: [[&[u8; 16]; 5]; 3] = [
 
 /// For each axis, the address bit each coordinate bit lands on.
 fn pattern(kind: usize, element_log2: u32, block_log2: u32) -> [Vec<u32>; 3] {
+    #[cfg(feature = "zig-texture")]
+    if let Some(axes) = zig_pattern(kind, element_log2, block_log2) {
+        return axes;
+    }
+    pattern_rust(kind, element_log2, block_log2)
+}
+
+fn pattern_rust(kind: usize, element_log2: u32, block_log2: u32) -> [Vec<u32>; 3] {
     let mut axes: [Vec<u32>; 3] = Default::default();
     let micro = MICRO[kind][element_log2 as usize];
     for bit in 0..8u32 {
@@ -558,6 +566,10 @@ impl Layout {
                 Error::Invalid
             });
         }
+        #[cfg(feature = "zig-texture")]
+        if let Some(offset) = zig_offset(self, m, x, y, z, depth) {
+            return Ok(offset);
+        }
         let (slice, z) = self.split(z);
         let base = u64::from(slice) * self.slice_size + m.offset;
         if self.desc.swizzle == Swizzle::LINEAR {
@@ -695,8 +707,11 @@ impl Layout {
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
+        #[cfg(feature = "zig-texture")]
+        let mut runs = if linear { Vec::new() } else { zig_plan_runs(self, m).unwrap_or_default() };
+        #[cfg(not(feature = "zig-texture"))]
         let mut runs = Vec::new();
-        if !linear {
+        if !linear && runs.is_empty() {
             let mut first_linear = 0;
             let mut first_tiled = self.column(m, 0) as usize;
             for x in 1..m.width {
@@ -782,7 +797,7 @@ impl Layout {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CopyRun {
     tiled: usize,
     linear: usize,
@@ -888,7 +903,85 @@ fn zig_layout(d: Desc) -> Option<Layout> {
 }
 
 #[cfg(feature = "zig-texture")]
+fn zig_plan_runs(layout: &Layout, mip: &Mip) -> Option<Vec<CopyRun>> {
+    let width = mip.width as usize;
+    if width == 0 { return None; }
+    let mut runs = vec![CopyRun { tiled: 0, linear: 0, len: 0 }; width];
+    let pattern = &layout.pattern[0];
+    // Zig writes at most width initialized C-layout entries to the buffer.
+    let count = unsafe { larp_zig_texture_plan_runs(width, layout.desc.element_bytes as usize,
+        layout.block[0] as usize, usize::try_from(layout.alignment).ok()?,
+        mip.tail.map_or(0, |tail| tail.x) as usize,
+        pattern.as_ptr(), pattern.len(), runs.as_mut_ptr(), runs.len()) };
+    if count == 0 || count > runs.len() { return None; }
+    runs.truncate(count);
+    Some(runs)
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigOffset {
+    x: usize, y: usize, z: usize,
+    width: usize, height: usize, depth: usize,
+    pitch: usize, element_bytes: usize,
+    block_width: usize, block_height: usize, block_depth: usize,
+    alignment: usize, slice_size: usize, mip_offset: usize,
+    tail_x: usize, tail_y: usize, thick: usize, linear: usize,
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_offset(layout: &Layout, mip: &Mip, x: u32, y: u32, z: u32, depth: u32) -> Option<u64> {
+    let input = ZigOffset {
+        x: x as usize, y: y as usize, z: z as usize,
+        width: mip.width as usize, height: mip.height as usize, depth: depth as usize,
+        pitch: mip.pitch as usize, element_bytes: layout.desc.element_bytes as usize,
+        block_width: layout.block[0] as usize, block_height: layout.block[1] as usize,
+        block_depth: layout.block[2] as usize, alignment: usize::try_from(layout.alignment).ok()?,
+        slice_size: usize::try_from(layout.slice_size).ok()?, mip_offset: usize::try_from(mip.offset).ok()?,
+        tail_x: mip.tail.map_or(0, |tail| tail.x) as usize,
+        tail_y: mip.tail.map_or(0, |tail| tail.y) as usize,
+        thick: usize::from(layout.thick), linear: usize::from(layout.desc.swizzle == Swizzle::LINEAR),
+    };
+    let mut output = 0usize;
+    let [px, py, pz] = &layout.pattern;
+    // All pattern pointers and the output remain valid and disjoint for the call.
+    let valid = unsafe { larp_zig_texture_offset(&input, px.as_ptr(), px.len(), py.as_ptr(), py.len(), pz.as_ptr(), pz.len(), &mut output) };
+    (valid != 0).then_some(output as u64)
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigPattern { lengths: [u32; 3], bits: [[u32; 16]; 3] }
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigFormat { bytes: u32, block: u32, stencil: u32 }
+
+#[cfg(feature = "zig-texture")]
+fn zig_pattern(kind: usize, element_log2: u32, block_log2: u32) -> Option<[Vec<u32>; 3]> {
+    let mut out = std::mem::MaybeUninit::<ZigPattern>::uninit();
+    let kind = u32::try_from(kind).ok()?;
+    // Zig validates inputs and initializes the complete C-layout result.
+    if unsafe { larp_zig_texture_pattern(kind, element_log2, block_log2, out.as_mut_ptr()) } == 0 { return None; }
+    let out = unsafe { out.assume_init() };
+    Some(std::array::from_fn(|axis| out.bits[axis][..out.lengths[axis] as usize].to_vec()))
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_format(dxgi: u32) -> Option<Format> {
+    let mut out = std::mem::MaybeUninit::<ZigFormat>::uninit();
+    if unsafe { larp_zig_texture_format(dxgi, out.as_mut_ptr()) } == 0 { return None; }
+    let out = unsafe { out.assume_init() };
+    Some(Format { bytes: out.bytes, block: out.block, stencil: out.stencil != 0 })
+}
+
+#[cfg(feature = "zig-texture")]
 unsafe extern "C" {
+    fn larp_zig_texture_plan_runs(width: usize, element_bytes: usize, block_width: usize, alignment: usize,
+        tail_x: usize, pattern: *const u32, pattern_len: usize, runs: *mut CopyRun, runs_len: usize) -> usize;
+    fn larp_zig_texture_offset(input: *const ZigOffset, px: *const u32, nx: usize, py: *const u32, ny: usize, pz: *const u32, nz: usize, output: *mut usize) -> u8;
+    fn larp_zig_texture_pattern(kind: u32, element_log2: u32, block_log2: u32, out: *mut ZigPattern) -> u8;
+    fn larp_zig_texture_format(dxgi: u32, out: *mut ZigFormat) -> u8;
     fn larp_zig_texture_layout(d: *const ZigDesc, out: *mut ZigLayout) -> u8;
     fn larp_zig_walk(w: *const ZigWalk, src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize, runs: *const CopyRun, runs_len: usize, y_pattern: *const u32, y_len: usize, z_pattern: *const u32, z_len: usize, detile: bool) -> u8;
     fn larp_zig_spread(bits: *const u32, bits_len: usize, output: *mut u32, output_len: usize) -> u8;
@@ -964,6 +1057,14 @@ pub struct Format {
 /// shortcut: those formats have no layout here; add them when a title uses
 /// one.
 pub fn format(dxgi: u32) -> Option<Format> {
+    #[cfg(feature = "zig-texture")]
+    { zig_format(dxgi) }
+    #[cfg(not(feature = "zig-texture"))]
+    { format_rust(dxgi) }
+}
+
+#[cfg(any(test, not(feature = "zig-texture")))]
+fn format_rust(dxgi: u32) -> Option<Format> {
     let (bytes, block, stencil) = match dxgi {
         1..=4 => (16, 1, false),
         9..=18 => (8, 1, false),
@@ -1152,5 +1253,94 @@ mod zig_layout_tests {
             }
         }
         assert!(count > 10000, "only {count} cases tested");
+    }
+}
+
+#[cfg(all(test, feature = "zig-texture"))]
+mod zig_texture_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn all_patterns_match_the_original() {
+        for kind in 0..3 {
+            for element in 0..5 {
+                for block in 8..=16 {
+                    assert_eq!(zig_pattern(kind, element, block).unwrap(), pattern_rust(kind, element, block),
+                        "kind={kind} element={element} block={block}");
+                }
+            }
+        }
+        assert!(zig_pattern(3, 0, 8).is_none());
+        assert!(zig_pattern(0, 5, 8).is_none());
+    }
+
+    #[test]
+    fn run_plans_match_original_for_tiled_textures() {
+        for dimension in [Dimension::Tex2d, Dimension::Tex3d] {
+            for swizzle in [Swizzle::SW_256B_S, Swizzle::SW_256B_D, Swizzle::SW_4KB_S,
+                Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+                for bytes in [1, 2, 4, 8, 16] {
+                    for width in [1, 3, 17, 65, 257] {
+                        let d = Desc { dimension, width, height: 33, depth: 3, mips: 6,
+                            element_bytes: bytes, block: 1, samples: 1, swizzle };
+                        let Ok(layout) = Layout::new(&d) else { continue };
+                        if !layout.addressable() { continue; }
+                        for mip in &layout.mips {
+                            let n = bytes as usize;
+                            let mut expected = Vec::new();
+                            let mut first_linear = 0;
+                            let mut first_tiled = layout.column(mip, 0) as usize;
+                            for x in 1..mip.width {
+                                let offset = layout.column(mip, x) as usize;
+                                let at = x as usize * n;
+                                if offset != first_tiled + (at - first_linear) {
+                                    expected.push(CopyRun { tiled: first_tiled, linear: first_linear, len: at - first_linear });
+                                    first_tiled = offset; first_linear = at;
+                                }
+                            }
+                            expected.push(CopyRun { tiled: first_tiled, linear: first_linear, len: mip.width as usize * n - first_linear });
+                            assert_eq!(zig_plan_runs(&layout, mip), Some(expected), "{d:?} {mip:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn element_offsets_match_original_across_layouts() {
+        for dimension in [Dimension::Tex2d, Dimension::Tex3d] {
+            for swizzle in [Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_256B_D,
+                Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+                for bytes in [1, 2, 4, 8, 16] {
+                    let d = Desc { dimension, width: 65, height: 33, depth: 7, mips: 6,
+                        element_bytes: bytes, block: 1, samples: 1, swizzle };
+                    let Ok(layout) = Layout::new(&d) else { continue };
+                    if !layout.addressable() { continue; }
+                    for m in &layout.mips {
+                        let depth = if dimension == Dimension::Tex3d { m.depth } else { layout.slices };
+                        for z in [0, depth - 1] {
+                            for y in [0, m.height - 1] {
+                                for x in [0, m.width - 1] {
+                                    let (slice, inner) = layout.split(z);
+                                    let base = u64::from(slice) * layout.slice_size + m.offset;
+                                    let expected = if swizzle == Swizzle::LINEAR {
+                                        base + (u64::from(y) * u64::from(m.pitch) + u64::from(x)) * u64::from(bytes)
+                                    } else { base + layout.row(m, y, inner) + layout.column(m, x) };
+                                    assert_eq!(zig_offset(&layout, m, x, y, z, depth), Some(expected), "{d:?} {x} {y} {z}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dxgi_formats_match_the_original() {
+        for dxgi in (0..=300).chain([u32::MAX]) {
+            assert_eq!(zig_format(dxgi), format_rust(dxgi), "DXGI {dxgi}");
+        }
     }
 }
