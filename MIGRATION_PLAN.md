@@ -7,15 +7,57 @@
 
 ## Целевые границы языков
 
-- Цель — перенести Rust-подсистемы на Zig поэтапно, стремясь к 85–90% Zig;
-  сохранить минимальный Rust entry point и FFI, пока он необходим для сборки.
-  Удалять Rust-реализацию только после переноса её поведения и проверок.
-- HLSL/FX, C/C++, заголовки и C# не переписывать и не удалять; интеграция
-  через существующие интерфейсы и C ABI. Vulkan-связанные части оставлены в
-  покое по прежнему отдельному указанию пользователя.
+- Цель — Zig 75–85%, Rust 5–10% и специализированные модули на Odin, Slang,
+  Nim и Elixir. Rust остаётся для CLI, системной интеграции и FFI. Старую
+  реализацию удалять только после переноса поведения и проверок.
+- C/C++ и нативные заголовки остаются внешними зависимостями; C# launcher и
+  текущие шейдеры сохраняются до проверенной замены. Шейдеры замены в
+  `shaders/replace/` запланированы на Slang при доступности исходников.
+  Vulkan-связанные части не переносить по прежнему указанию пользователя.
 - Горячие пути проектировать без аллокаций и с измерениями. Lock-free,
   асинхронный PSO и замещающий pipeline требуют корректности для каждого
   случая: нельзя обещать zero-stutter или применять неподходящий pipeline.
+
+## Полиглотная архитектура: целевое распределение (проект, не текущая реализация)
+
+Инвентаризация дерева: `crates/` — 10 Rust-крейтов; `apps/larp/` — CLI и
+хук-интеграция; `launcher/` — Windows Forms на C#; `xtask/` — обслуживание
+репозитория и perf-анализ; `scripts/` — три PowerShell-скрипта. В
+`shaders/replace/` в репозитории сейчас только README, исходники замен
+передаются отдельно через `LARP_SHADERS_DIR`. В `crates/larp-gpu/src/` есть
+два HLSL-файла; их не удалять без проверенного и разрешённого аналога.
+Этот обзор — карта исходников и зависимостей, не доказанный полный аудит
+каждой строки, производительности, безопасности и утечек.
+
+Целевые доли Zig 75–85%, Rust 5–10% — ориентир, не метрика корректности;
+C/C++ остаются нативными библиотеками, заголовки и внешние зависимости не
+переписываются. Статистика GitHub определяется байтами, а не FPS.
+
+| Область / конкретные модули | Целевой язык | Основание и критерий перехода |
+|---|---|---|
+| `crates/larp-core/src/pad.rs` и `src/pad.zig` | Zig + Rust ABI | Расчёт клавиш уже в Zig; Rust держит публичные типы и callback. Профилировать таблицы; тесты всех 256 значений. |
+| `larp-core/config.rs`, `policy.rs`, `logging.rs` | Rust | Явно оставленный системный конфиг/реестр и интеграция с существующим tracing; не являются GPU hot path. |
+| `larp-formats/texture.rs`, `bcpack*.rs`, `xma.rs` | Zig, тонкий Rust ABI | Изолированные buffer-to-buffer операции, фиксированная память и SIMD дают управляемый профиль; сверять байты, размеры, ошибки и измерять скорость. AVX2 оставить Rust, пока Zig-реализация не быстрее и не прошла parity. |
+| `larp-formats/gfx.rs`, `larp-game/sgd5.rs`, `larp-pe/{image,implib}.rs` | Nim + C ABI | Выбран Nim: возможна генерация C и обычная Windows-сборка без Haskell RTS; проверить ABI, аллокатор, обработку повреждённых данных и скорость. Алгебраические типы сами по себе не доказывают надёжность. |
+| `larp-shader/{dxbc,dxil,native,ir,structure,resource,io}.rs`, `gfx10/` | Nim для синтаксиса/AST, Zig для горячего декодирования | Разделить валидирующий фронтенд от критичных по скорости проходов; передавать срезы с явно оговорённым временем жизни. Проверить лишние копии, throughput и идентичность IR. |
+| `larp-shader/emit/`, `larp-shader/bvh.rs`, `spill.rs` | Zig; Odin только для выделенной математики | Генерация и трансформации могут использовать Zig; перенос только чистой математики в Odin — после измерения стоимости ABI. Сверять побайтный DXIL, интерфейсы и кэш-ключи. |
+| `larp-gpu/{host,device,resource,queue,queues,fence,barriers,object,allocators,heaps,staging,slotfree}.rs` | Zig | DX12 вызовы и владение объектами/фенсами требуют явного ABI и lifetime; нельзя сбрасывать память до завершения GPU. Реальные проверки на Windows/GPU обязательны. Vulkan-связанный код остаётся неприкосновенным. |
+| `larp-gpu/pipeline/`, `pipeline.rs`, `shader_cache.rs`, `drivercache.rs` | Zig | Очередь уже асинхронная и приоритизированная. Lock-free и pinning проверяются на гонки, starvation, отказ, Windows-топологию и задержки; совместимый fallback PSO возможен только при доказанных root signature/форматах/сайд-эффектах. |
+| `larp-gpu/{bvh,primitive,hud_layout,planes,gbuffer,postfx}.rs` и изолированные math-хелперы | Odin после выделения чистых вычислений; Zig для GPU API | Математика остаётся без владения COM; потребуются тесты численной точности и benchmark, перенос сам по себе не ускоряет кадр. |
+| Остальные `larp-gpu/src/*.rs`, `larp-hle/src/`, `larp-loader/src/`, системные перехватчики `larp-game/` | Zig, Rust ABI пока нужен | Системные контракты, синхронизация и ошибки сохраняются; без измерений нельзя обещать ускорение или нулевые статтеры. |
+| `apps/larp/src/main.rs`, CLI, конфиг и реестр | Rust | Clap, запуск и тонкий интеграционный каркас; тяжёлые обработчики и вычисления — Zig/Nim/Odin. |
+| `launcher/Launcher.cs`, `Ui.cs`, `tests/` | Elixir/OTP для отдельного супервизора; UI пока C# | BEAM полезен для изоляции процессов, но замена UI и упаковки — отдельный проект; Windows runtime, логирование, тесты и UX должны остаться рабочими. Взаимодействие процессов требует IPC, а не zero-copy C ABI. |
+| `shaders/replace/` и `apps/larp/build.rs` | Slang для доступных собственных замен, DXIL на выходе; Rust/Powershell build glue временно | Файлов шейдеров в этом дереве нет. До перехода нужны права на исходники, compiler pin, эквивалентность DXIL/root signature/heap layouts и сравнение на реальном GPU. |
+| `xtask/src/cpu*`, `perf/*`, `policy.rs`, `main.rs` | Odin; Rust оболочка временно | Утилиты не влияют напрямую на FPS; сохранить CLI, форматы отчётов, Win32 dbghelp и проверки политики. |
+| `scripts/*.ps1`, C/C++/C# SDK и заголовки, `.github/workflows/` | PowerShell / нативный C ABI / YAML | Не переписывать внешние SDK; сборку расширять только после фиксации и проверки toolchain для каждого нового языка. |
+| `larp-tracy/src/lib.rs`, `larp-pipeline/{cache,lib}.rs` | Zig с Rust ABI на переходный период | Сохранить совместимость с профайлером, ключами кэша, отказами I/O и форматами хранения. |
+
+Nim, Odin, Slang и Elixir в текущем CI не установлены. Их ввод — отдельные
+проверяемые задачи: стабильные версии, Windows x64, лицензии, размещение
+runtime, ABI/владение, повторяемая упаковка и тесты до переключения релиза.
+Elixir не является нативным C ABI компонентом в том же смысле, что Zig/Odin;
+запуск через процессы потребует протокола и сериализации. Zero-copy допустим
+только там, где действительно разделяются память и срок жизни буферов.
 
 ## Приоритеты и ограничения
 
@@ -51,338 +93,342 @@
 
 ## Карта исходных модулей Rust
 
-- [ ] `apps/larp/build.rs`
-- [~] `apps/larp/src/agility.rs`
-- [ ] `apps/larp/src/census.rs`
-- [ ] `apps/larp/src/copyback.rs`
-- [ ] `apps/larp/src/heap_events.rs`
-- [~] `apps/larp/src/hooks.rs`
-- [~] `apps/larp/src/host_name.rs`
-- [ ] `apps/larp/src/inspect.rs`
-- [~] `apps/larp/src/main.rs`
-- [ ] `apps/larp/src/mips.rs`
-- [ ] `apps/larp/src/mods.rs`
-- [ ] `apps/larp/src/pieces.rs`
-- [ ] `apps/larp/src/precompile.rs`
-- [ ] `apps/larp/src/run.rs`
-- [ ] `apps/larp/src/shader.rs`
-- [ ] `apps/larp/src/subrender.rs`
-- [ ] `apps/larp/src/translate.rs`
-- [ ] `crates/larp-core/build.rs`
-- [ ] `crates/larp-core/src/config.rs`
-- [ ] `crates/larp-core/src/lib.rs`
-- [ ] `crates/larp-core/src/logging.rs`
-- [~] `crates/larp-core/src/pad.rs`
-- [ ] `crates/larp-core/src/policy.rs`
-- [ ] `crates/larp-formats/build.rs`
-- [ ] `crates/larp-formats/src/bcpack/avx2.rs`
-- [~] `crates/larp-formats/src/bcpack.rs`
-- [ ] `crates/larp-formats/src/gfx.rs`
-- [ ] `crates/larp-formats/src/lib.rs`
-- [~] `crates/larp-formats/src/texture.rs`
-- [ ] `crates/larp-formats/src/xma/tables.rs`
-- [~] `crates/larp-formats/src/xma.rs`
-- [ ] `crates/larp-formats/tests/texture_copy_parity.rs`
-- [ ] `crates/larp-game/src/hooks.rs`
-- [ ] `crates/larp-game/src/lib.rs`
-- [ ] `crates/larp-game/src/mips.rs`
-- [ ] `crates/larp-game/src/prompts/font.rs`
-- [ ] `crates/larp-game/src/prompts/hook.rs`
-- [ ] `crates/larp-game/src/prompts/playstation.rs`
-- [ ] `crates/larp-game/src/prompts.rs`
-- [ ] `crates/larp-game/src/settings.rs`
-- [ ] `crates/larp-game/src/sgd5.rs`
-- [ ] `crates/larp-game/src/subrender.rs`
-- [ ] `crates/larp-game/src/subrender_table.rs`
-- [ ] `crates/larp-gpu/build.rs`
-- [ ] `crates/larp-gpu/src/aftermath.rs`
-- [ ] `crates/larp-gpu/src/allocators.rs`
-- [ ] `crates/larp-gpu/src/askwhy.rs`
-- [ ] `crates/larp-gpu/src/barriers.rs`
-- [ ] `crates/larp-gpu/src/bufobj/rings.rs`
-- [ ] `crates/larp-gpu/src/bufobj/seen.rs`
-- [ ] `crates/larp-gpu/src/bufobj.rs`
-- [ ] `crates/larp-gpu/src/bvh.rs`
-- [ ] `crates/larp-gpu/src/byteviews.rs`
-- [ ] `crates/larp-gpu/src/capture.rs`
-- [ ] `crates/larp-gpu/src/cardmem.rs`
-- [ ] `crates/larp-gpu/src/cardzones.rs`
-- [ ] `crates/larp-gpu/src/console.rs`
-- [ ] `crates/larp-gpu/src/constcheck.rs`
-- [ ] `crates/larp-gpu/src/copyback/buffers.rs`
-- [ ] `crates/larp-gpu/src/copyback/readbacks/tests.rs`
-- [ ] `crates/larp-gpu/src/copyback/readbacks.rs`
-- [ ] `crates/larp-gpu/src/copyback.rs`
-- [ ] `crates/larp-gpu/src/copystat.rs`
-- [ ] `crates/larp-gpu/src/cpus.rs`
-- [ ] `crates/larp-gpu/src/cpusample/modules.rs`
-- [ ] `crates/larp-gpu/src/cpusample/tally.rs`
-- [ ] `crates/larp-gpu/src/cpusample/tests.rs`
-- [ ] `crates/larp-gpu/src/cpusample/unwind.rs`
-- [ ] `crates/larp-gpu/src/cpusample.rs`
-- [ ] `crates/larp-gpu/src/cullfirst.rs`
-- [ ] `crates/larp-gpu/src/descriptor/host.rs`
-- [ ] `crates/larp-gpu/src/descriptor/stage.rs`
-- [ ] `crates/larp-gpu/src/descriptor.rs`
-- [ ] `crates/larp-gpu/src/device.rs`
-- [ ] `crates/larp-gpu/src/dlss.rs`
-- [ ] `crates/larp-gpu/src/dlssfg.rs`
-- [ ] `crates/larp-gpu/src/draw.rs`
-- [ ] `crates/larp-gpu/src/drivercache.rs`
-- [ ] `crates/larp-gpu/src/dxgi.rs`
-- [ ] `crates/larp-gpu/src/fence.rs`
-- [ ] `crates/larp-gpu/src/ffx.rs`
-- [ ] `crates/larp-gpu/src/fillclose.rs`
-- [ ] `crates/larp-gpu/src/finals.rs`
-- [ ] `crates/larp-gpu/src/formatviews.rs`
-- [ ] `crates/larp-gpu/src/frame.rs`
-- [ ] `crates/larp-gpu/src/framewaits.rs`
-- [ ] `crates/larp-gpu/src/fsr.rs`
-- [ ] `crates/larp-gpu/src/fsrfg.rs`
-- [ ] `crates/larp-gpu/src/gbuffer.rs`
-- [ ] `crates/larp-gpu/src/halves.rs`
-- [ ] `crates/larp-gpu/src/hdr.rs`
-- [ ] `crates/larp-gpu/src/heapcount.rs`
-- [ ] `crates/larp-gpu/src/heapfeed.rs`
-- [ ] `crates/larp-gpu/src/heaps.rs`
-- [ ] `crates/larp-gpu/src/host/meter.rs`
-- [ ] `crates/larp-gpu/src/host/scatter.rs`
-- [ ] `crates/larp-gpu/src/host/wait_test_support.rs`
-- [ ] `crates/larp-gpu/src/host.rs`
-- [ ] `crates/larp-gpu/src/hostcaps.rs`
-- [ ] `crates/larp-gpu/src/hostmem.rs`
-- [ ] `crates/larp-gpu/src/hud_layout.rs`
-- [ ] `crates/larp-gpu/src/hudless.rs`
-- [ ] `crates/larp-gpu/src/indirect.rs`
-- [ ] `crates/larp-gpu/src/lib.rs`
-- [ ] `crates/larp-gpu/src/list/wait_tests.rs`
-- [ ] `crates/larp-gpu/src/list.rs`
-- [ ] `crates/larp-gpu/src/loopreport.rs`
-- [ ] `crates/larp-gpu/src/made.rs`
-- [ ] `crates/larp-gpu/src/memline.rs`
-- [ ] `crates/larp-gpu/src/memory.rs`
-- [ ] `crates/larp-gpu/src/mips.rs`
-- [ ] `crates/larp-gpu/src/mvfg.rs`
-- [ ] `crates/larp-gpu/src/nullviews.rs`
-- [ ] `crates/larp-gpu/src/nvapi.rs`
-- [ ] `crates/larp-gpu/src/nvprofile.rs`
-- [ ] `crates/larp-gpu/src/object.rs`
-- [ ] `crates/larp-gpu/src/output_mode.rs`
-- [ ] `crates/larp-gpu/src/overlay/font.rs`
-- [ ] `crates/larp-gpu/src/overlay/perf.rs`
-- [ ] `crates/larp-gpu/src/overlay.rs`
-- [ ] `crates/larp-gpu/src/pager.rs`
-- [ ] `crates/larp-gpu/src/passes.rs`
-- [ ] `crates/larp-gpu/src/passrec.rs`
-- [ ] `crates/larp-gpu/src/perf_flags.rs`
-- [ ] `crates/larp-gpu/src/pickwatch.rs`
-- [ ] `crates/larp-gpu/src/pieces.rs`
-- [ ] `crates/larp-gpu/src/pipeline/blobs/hardware_test.rs`
-- [ ] `crates/larp-gpu/src/pipeline/blobs/tests.rs`
-- [ ] `crates/larp-gpu/src/pipeline/blobs.rs`
-- [ ] `crates/larp-gpu/src/pipeline/created/retry_tests.rs`
-- [ ] `crates/larp-gpu/src/pipeline/created/tests.rs`
-- [ ] `crates/larp-gpu/src/pipeline/created.rs`
-- [ ] `crates/larp-gpu/src/pipeline/host.rs`
-- [ ] `crates/larp-gpu/src/pipeline/make.rs`
-- [ ] `crates/larp-gpu/src/pipeline/precompile.rs`
-- [ ] `crates/larp-gpu/src/pipeline.rs`
-- [ ] `crates/larp-gpu/src/pix.rs`
-- [ ] `crates/larp-gpu/src/planes.rs`
-- [ ] `crates/larp-gpu/src/poolheap.rs`
-- [ ] `crates/larp-gpu/src/posfetch.rs`
-- [ ] `crates/larp-gpu/src/postfx.rs`
-- [ ] `crates/larp-gpu/src/primitive.rs`
-- [ ] `crates/larp-gpu/src/query.rs`
-- [ ] `crates/larp-gpu/src/queue.rs`
-- [ ] `crates/larp-gpu/src/queues.rs`
-- [ ] `crates/larp-gpu/src/reflex.rs`
-- [ ] `crates/larp-gpu/src/regions.rs`
-- [ ] `crates/larp-gpu/src/resource.rs`
-- [ ] `crates/larp-gpu/src/root.rs`
-- [ ] `crates/larp-gpu/src/rootsize.rs`
-- [ ] `crates/larp-gpu/src/rrdecode.rs`
-- [ ] `crates/larp-gpu/src/rt.rs`
-- [ ] `crates/larp-gpu/src/safecopy.rs`
-- [ ] `crates/larp-gpu/src/sampler.rs`
-- [ ] `crates/larp-gpu/src/shader_cache.rs`
-- [ ] `crates/larp-gpu/src/shader_replace.rs`
-- [ ] `crates/larp-gpu/src/shadow.rs`
-- [ ] `crates/larp-gpu/src/sharpen.rs`
-- [ ] `crates/larp-gpu/src/shows.rs`
-- [ ] `crates/larp-gpu/src/signature.rs`
-- [ ] `crates/larp-gpu/src/skinstat.rs`
-- [ ] `crates/larp-gpu/src/slotfree.rs`
-- [ ] `crates/larp-gpu/src/sparse.rs`
-- [ ] `crates/larp-gpu/src/staging.rs`
-- [ ] `crates/larp-gpu/src/stall.rs`
-- [ ] `crates/larp-gpu/src/streamed.rs`
-- [ ] `crates/larp-gpu/src/streamline.rs`
-- [ ] `crates/larp-gpu/src/submitzones.rs`
-- [ ] `crates/larp-gpu/src/tablefill.rs`
-- [ ] `crates/larp-gpu/src/tableslots.rs`
-- [ ] `crates/larp-gpu/src/tdr.rs`
-- [ ] `crates/larp-gpu/src/texevents.rs`
-- [ ] `crates/larp-gpu/src/texheap.rs`
-- [ ] `crates/larp-gpu/src/texlevels.rs`
-- [ ] `crates/larp-gpu/src/texture.rs`
-- [ ] `crates/larp-gpu/src/titleviews.rs`
-- [ ] `crates/larp-gpu/src/vendor.rs`
-- [ ] `crates/larp-gpu/src/vmcalls.rs`
-- [ ] `crates/larp-gpu/src/watch.rs`
-- [ ] `crates/larp-gpu/src/wcdemand.rs`
-- [ ] `crates/larp-gpu/src/wcheap.rs`
-- [ ] `crates/larp-gpu/src/writers.rs`
-- [ ] `crates/larp-hle/src/firstperson.rs`
-- [ ] `crates/larp-hle/src/host.rs`
-- [ ] `crates/larp-hle/src/lib.rs`
-- [ ] `crates/larp-hle/src/modules/apu.rs`
-- [ ] `crates/larp-hle/src/modules/audio.rs`
-- [ ] `crates/larp-hle/src/modules/bink.rs`
-- [ ] `crates/larp-hle/src/modules/d3d12x.rs`
-- [ ] `crates/larp-hle/src/modules/display.rs`
-- [ ] `crates/larp-hle/src/modules/dsp.rs`
-- [ ] `crates/larp-hle/src/modules/dstorage/destinations.rs`
-- [ ] `crates/larp-hle/src/modules/dstorage/same.rs`
-- [ ] `crates/larp-hle/src/modules/dstorage/stats.rs`
-- [ ] `crates/larp-hle/src/modules/dstorage/store.rs`
-- [ ] `crates/larp-hle/src/modules/dstorage.rs`
-- [ ] `crates/larp-hle/src/modules/files.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/binds.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/menumouse.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/mnk.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/mouse.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/playstation.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/script.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/sdl.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput/stats.rs`
-- [ ] `crates/larp-hle/src/modules/gameinput.rs`
-- [ ] `crates/larp-hle/src/modules/kernel.rs`
-- [ ] `crates/larp-hle/src/modules/lifecycle.rs`
-- [ ] `crates/larp-hle/src/modules/media.rs`
-- [ ] `crates/larp-hle/src/modules/mod.rs`
-- [ ] `crates/larp-hle/src/modules/net.rs`
-- [ ] `crates/larp-hle/src/modules/placement.rs`
-- [ ] `crates/larp-hle/src/modules/speech.rs`
-- [ ] `crates/larp-hle/src/modules/storage.rs`
-- [ ] `crates/larp-hle/src/modules/waits.rs`
-- [ ] `crates/larp-hle/src/modules/xasync.rs`
-- [ ] `crates/larp-hle/src/modules/xg.rs`
-- [ ] `crates/larp-hle/src/modules/xgame.rs`
-- [ ] `crates/larp-hle/src/modules/xgameruntime.rs`
-- [ ] `crates/larp-hle/src/modules/xgamesave.rs`
-- [ ] `crates/larp-hle/src/modules/xgameui.rs`
-- [ ] `crates/larp-hle/src/modules/xmem.rs`
-- [ ] `crates/larp-hle/src/modules/xnetworking.rs`
-- [ ] `crates/larp-hle/src/modules/xpackage.rs`
-- [ ] `crates/larp-hle/src/modules/xstore.rs`
-- [ ] `crates/larp-hle/src/modules/xsystem.rs`
-- [ ] `crates/larp-hle/src/modules/xuser.rs`
-- [ ] `crates/larp-hle/src/mouselook.rs`
-- [ ] `crates/larp-hle/src/rainrange.rs`
-- [ ] `crates/larp-hle/src/registry.rs`
-- [ ] `crates/larp-hle/src/runtime.rs`
-- [ ] `crates/larp-hle/src/settings/file.rs`
-- [ ] `crates/larp-hle/src/settings/menu.rs`
-- [ ] `crates/larp-hle/src/settings.rs`
-- [ ] `crates/larp-hle/src/vehicle.rs`
-- [ ] `crates/larp-loader/src/after.rs`
-- [ ] `crates/larp-loader/src/callhook.rs`
-- [ ] `crates/larp-loader/src/console_insn.rs`
-- [ ] `crates/larp-loader/src/crash.rs`
-- [ ] `crates/larp-loader/src/detour.rs`
-- [ ] `crates/larp-loader/src/hooks.rs`
-- [ ] `crates/larp-loader/src/lib.rs`
-- [ ] `crates/larp-loader/src/prepare.rs`
-- [ ] `crates/larp-loader/src/relocate.rs`
-- [ ] `crates/larp-loader/src/replay.rs`
-- [ ] `crates/larp-loader/src/resolve.rs`
-- [ ] `crates/larp-loader/src/stacks.rs`
-- [ ] `crates/larp-loader/src/threads.rs`
-- [ ] `crates/larp-loader/src/thunks.rs`
-- [ ] `crates/larp-loader/src/tls.rs`
-- [ ] `crates/larp-loader/src/tls_watch.rs`
-- [ ] `crates/larp-loader/src/windows.rs`
-- [ ] `crates/larp-pe/src/image.rs`
-- [ ] `crates/larp-pe/src/implib.rs`
-- [ ] `crates/larp-pe/src/layout.rs`
-- [ ] `crates/larp-pe/src/lib.rs`
-- [ ] `crates/larp-pipeline/src/cache.rs`
-- [ ] `crates/larp-pipeline/src/lib.rs`
-- [ ] `crates/larp-shader/src/bvh.rs`
-- [ ] `crates/larp-shader/src/dxbc.rs`
-- [ ] `crates/larp-shader/src/dxil.rs`
-- [ ] `crates/larp-shader/src/emit/alike.rs`
-- [ ] `crates/larp-shader/src/emit/bitcode/opt.rs`
-- [ ] `crates/larp-shader/src/emit/bitcode/pairs.rs`
-- [ ] `crates/larp-shader/src/emit/bitcode.rs`
-- [ ] `crates/larp-shader/src/emit/buffer_tests.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/alike.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/batched_lane_reads.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/chosen_samplers.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/code.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/counted_views.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/defrag_scan.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/exchanged_adds.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/half_wave_lds.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/idle_lds_reads.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/no_lens_flare.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/no_screen_gradient_dm.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/no_vignette.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/ordered_views.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/own_barriers.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/rules.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/stripped_gone.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash/whole.rs`
-- [ ] `crates/larp-shader/src/emit/by_hash.rs`
-- [ ] `crates/larp-shader/src/emit/container.rs`
-- [ ] `crates/larp-shader/src/emit/counted.rs`
-- [ ] `crates/larp-shader/src/emit/halves.rs`
-- [ ] `crates/larp-shader/src/emit/host.rs`
-- [ ] `crates/larp-shader/src/emit/intersect.rs`
-- [ ] `crates/larp-shader/src/emit/lanes.rs`
-- [ ] `crates/larp-shader/src/emit/levers.rs`
-- [ ] `crates/larp-shader/src/emit/lower.rs`
-- [ ] `crates/larp-shader/src/emit/made.rs`
-- [ ] `crates/larp-shader/src/emit/mod.rs`
-- [ ] `crates/larp-shader/src/emit/own_bits.rs`
-- [ ] `crates/larp-shader/src/emit/postfx.rs`
-- [ ] `crates/larp-shader/src/emit/rayquery.rs`
-- [ ] `crates/larp-shader/src/emit/rect.rs`
-- [ ] `crates/larp-shader/src/emit/sampler.rs`
-- [ ] `crates/larp-shader/src/emit/shader.rs`
-- [ ] `crates/larp-shader/src/emit/sites/table.rs`
-- [ ] `crates/larp-shader/src/emit/sites.rs`
-- [ ] `crates/larp-shader/src/emit/threading.rs`
-- [ ] `crates/larp-shader/src/emit/validator.rs`
-- [ ] `crates/larp-shader/src/emit/wave.rs`
-- [ ] `crates/larp-shader/src/gfx10/fields.rs`
-- [ ] `crates/larp-shader/src/gfx10/mod.rs`
-- [ ] `crates/larp-shader/src/gfx10/opcodes.rs`
-- [ ] `crates/larp-shader/src/gfx10/sp3.rs`
-- [ ] `crates/larp-shader/src/io.rs`
-- [ ] `crates/larp-shader/src/ir/tests.rs`
-- [ ] `crates/larp-shader/src/ir.rs`
-- [ ] `crates/larp-shader/src/lib.rs`
-- [ ] `crates/larp-shader/src/native.rs`
-- [ ] `crates/larp-shader/src/resource.rs`
-- [ ] `crates/larp-shader/src/spill.rs`
-- [ ] `crates/larp-shader/src/structure.rs`
-- [ ] `crates/larp-shader/tests/page_boundaries/dispatch.rs`
-- [ ] `crates/larp-shader/tests/page_boundaries/dxil.rs`
-- [ ] `crates/larp-shader/tests/page_boundaries/page_boundary_input.rs`
-- [ ] `crates/larp-shader/tests/page_boundaries.rs`
-- [ ] `crates/larp-tracy/src/lib.rs`
-- [ ] `xtask/src/cpu/symbols.rs`
-- [ ] `xtask/src/cpu.rs`
-- [ ] `xtask/src/main.rs`
-- [ ] `xtask/src/perf/json.rs`
-- [ ] `xtask/src/perf/mod.rs`
-- [ ] `xtask/src/perf/parse.rs`
-- [ ] `xtask/src/perf/render.rs`
-- [ ] `xtask/src/perf/run.rs`
-- [ ] `xtask/src/policy.rs`
-- [ ] `xtask/src/posfetch.rs`
+Для каждого файла после пути указан предполагаемый целевой язык/слой;
+это план, не утверждение, что код уже перенесён. Тесты и build.rs остаются
+на Rust как инфраструктура до готовности эквивалентной сборки.
+
+- [ ] `apps/larp/build.rs` → Rust инфраструктура/ABI на переходе
+- [~] `apps/larp/src/agility.rs` → Rust системный каркас + Zig для чистых операций
+- [ ] `apps/larp/src/census.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/copyback.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/heap_events.rs` → Zig + Rust ABI
+- [~] `apps/larp/src/hooks.rs` → Zig + Rust ABI
+- [~] `apps/larp/src/host_name.rs` → Rust системный каркас + Zig для чистых операций
+- [ ] `apps/larp/src/inspect.rs` → Zig + Rust ABI
+- [~] `apps/larp/src/main.rs` → Rust системный каркас + Zig для чистых операций
+- [ ] `apps/larp/src/mips.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/mods.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/pieces.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/precompile.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/run.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/shader.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/subrender.rs` → Zig + Rust ABI
+- [ ] `apps/larp/src/translate.rs` → Zig + Rust ABI
+- [ ] `crates/larp-core/build.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-core/src/config.rs` → Rust конфиг/политика/интеграция
+- [ ] `crates/larp-core/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-core/src/logging.rs` → Rust конфиг/политика/интеграция
+- [~] `crates/larp-core/src/pad.rs` → Zig + Rust ABI
+- [ ] `crates/larp-core/src/policy.rs` → Rust конфиг/политика/интеграция
+- [ ] `crates/larp-formats/build.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-formats/src/bcpack/avx2.rs` → Zig кодек + Rust ABI
+- [~] `crates/larp-formats/src/bcpack.rs` → Zig кодек + Rust ABI
+- [ ] `crates/larp-formats/src/gfx.rs` → Nim парсер + Rust ABI
+- [ ] `crates/larp-formats/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [~] `crates/larp-formats/src/texture.rs` → Zig кодек + Rust ABI
+- [ ] `crates/larp-formats/src/xma/tables.rs` → Zig кодек + Rust ABI
+- [~] `crates/larp-formats/src/xma.rs` → Zig кодек + Rust ABI
+- [ ] `crates/larp-formats/tests/texture_copy_parity.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-game/src/hooks.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-game/src/mips.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/prompts/font.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/prompts/hook.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/prompts/playstation.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/prompts.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/settings.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/sgd5.rs` → Nim парсер + Rust ABI
+- [ ] `crates/larp-game/src/subrender.rs` → Zig + Rust ABI
+- [ ] `crates/larp-game/src/subrender_table.rs` → Zig + Rust ABI
+- [ ] `crates/larp-gpu/build.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-gpu/src/aftermath.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/allocators.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/askwhy.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/barriers.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/bufobj/rings.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/bufobj/seen.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/bufobj.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/bvh.rs` → Odin чистая математика + Zig DX12
+- [ ] `crates/larp-gpu/src/byteviews.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/capture.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cardmem.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cardzones.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/console.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/constcheck.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/copyback/buffers.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/copyback/readbacks/tests.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/copyback/readbacks.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/copyback.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/copystat.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cpus.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cpusample/modules.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cpusample/tally.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cpusample/tests.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cpusample/unwind.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cpusample.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/cullfirst.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/descriptor/host.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/descriptor/stage.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/descriptor.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/device.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/dlss.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/dlssfg.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/draw.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/drivercache.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/dxgi.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/fence.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/ffx.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/fillclose.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/finals.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/formatviews.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/frame.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/framewaits.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/fsr.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/fsrfg.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/gbuffer.rs` → Odin чистая математика + Zig DX12
+- [ ] `crates/larp-gpu/src/halves.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/hdr.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/heapcount.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/heapfeed.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/heaps.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/host/meter.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/host/scatter.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/host/wait_test_support.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/host.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/hostcaps.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/hostmem.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/hud_layout.rs` → Odin чистая математика + Zig DX12
+- [ ] `crates/larp-gpu/src/hudless.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/indirect.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-gpu/src/list/wait_tests.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/list.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/loopreport.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/made.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/memline.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/memory.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/mips.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/mvfg.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/nullviews.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/nvapi.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/nvprofile.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/object.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/output_mode.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/overlay/font.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/overlay/perf.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/overlay.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pager.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/passes.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/passrec.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/perf_flags.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pickwatch.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pieces.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/blobs/hardware_test.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/blobs/tests.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/blobs.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/created/retry_tests.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/created/tests.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/created.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/host.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/make.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline/precompile.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pipeline.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/pix.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/planes.rs` → Odin чистая математика + Zig DX12
+- [ ] `crates/larp-gpu/src/poolheap.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/posfetch.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/postfx.rs` → Odin чистая математика + Zig DX12
+- [ ] `crates/larp-gpu/src/primitive.rs` → Odin чистая математика + Zig DX12
+- [ ] `crates/larp-gpu/src/query.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/queue.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/queues.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/reflex.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/regions.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/resource.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/root.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/rootsize.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/rrdecode.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/rt.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/safecopy.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/sampler.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/shader_cache.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/shader_replace.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/shadow.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/sharpen.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/shows.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/signature.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/skinstat.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/slotfree.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/sparse.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/staging.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/stall.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/streamed.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/streamline.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/submitzones.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/tablefill.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/tableslots.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/tdr.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/texevents.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/texheap.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/texlevels.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/texture.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/titleviews.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/vendor.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/vmcalls.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/watch.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/wcdemand.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/wcheap.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-gpu/src/writers.rs` → Zig DX12/ресурсы; Vulkan не трогать
+- [ ] `crates/larp-hle/src/firstperson.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/host.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-hle/src/modules/apu.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/audio.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/bink.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/d3d12x.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/display.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/dsp.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/dstorage/destinations.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/dstorage/same.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/dstorage/stats.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/dstorage/store.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/dstorage.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/files.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/binds.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/menumouse.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/mnk.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/mouse.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/playstation.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/script.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/sdl.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput/stats.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/gameinput.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/kernel.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/lifecycle.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/media.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/mod.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/net.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/placement.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/speech.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/storage.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/waits.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xasync.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xg.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xgame.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xgameruntime.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xgamesave.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xgameui.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xmem.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xnetworking.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xpackage.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xstore.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xsystem.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/modules/xuser.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/mouselook.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/rainrange.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/registry.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/runtime.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/settings/file.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/settings/menu.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/settings.rs` → Zig + Rust ABI
+- [ ] `crates/larp-hle/src/vehicle.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/after.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/callhook.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/console_insn.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/crash.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/detour.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/hooks.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-loader/src/prepare.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/relocate.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/replay.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/resolve.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/stacks.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/threads.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/thunks.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/tls.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/tls_watch.rs` → Zig + Rust ABI
+- [ ] `crates/larp-loader/src/windows.rs` → Zig + Rust ABI
+- [ ] `crates/larp-pe/src/image.rs` → Nim PE-парсер + Rust ABI
+- [ ] `crates/larp-pe/src/implib.rs` → Nim PE-парсер + Rust ABI
+- [ ] `crates/larp-pe/src/layout.rs` → Nim PE-парсер + Rust ABI
+- [ ] `crates/larp-pe/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-pipeline/src/cache.rs` → Zig + Rust ABI
+- [ ] `crates/larp-pipeline/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-shader/src/bvh.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/dxbc.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/dxil.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/emit/alike.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/bitcode/opt.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/bitcode/pairs.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/bitcode.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/buffer_tests.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/alike.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/batched_lane_reads.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/chosen_samplers.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/code.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/counted_views.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/defrag_scan.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/exchanged_adds.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/half_wave_lds.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/idle_lds_reads.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/no_lens_flare.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/no_screen_gradient_dm.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/no_vignette.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/ordered_views.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/own_barriers.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/rules.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/stripped_gone.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash/whole.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/by_hash.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/container.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/counted.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/halves.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/host.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/intersect.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/lanes.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/levers.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/lower.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/made.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/mod.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/own_bits.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/postfx.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/rayquery.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/rect.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/sampler.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/shader.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/sites/table.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/sites.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/threading.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/validator.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/emit/wave.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/gfx10/fields.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/gfx10/mod.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/gfx10/opcodes.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/gfx10/sp3.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/io.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/ir/tests.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/ir.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-shader/src/native.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/resource.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/src/spill.rs` → Zig; изолированная математика Odin по измерениям
+- [ ] `crates/larp-shader/src/structure.rs` → Nim парсер/AST + Zig горячий декодер
+- [ ] `crates/larp-shader/tests/page_boundaries/dispatch.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-shader/tests/page_boundaries/dxil.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-shader/tests/page_boundaries/page_boundary_input.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-shader/tests/page_boundaries.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `crates/larp-tracy/src/lib.rs` → Rust инфраструктура/ABI на переходе
+- [ ] `xtask/src/cpu/symbols.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/cpu.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/main.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/perf/json.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/perf/mod.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/perf/parse.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/perf/render.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/perf/run.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/policy.rs` → Odin; Rust CLI/Win32 на переходе
+- [ ] `xtask/src/posfetch.rs` → Odin; Rust CLI/Win32 на переходе
 
 ## Zig-модули (часть интегрирована через C ABI)
 
@@ -393,7 +439,7 @@
 - [~] `src/frontend.zig` — часть соответствующей подсистемы; полный исходный Rust-модуль не заменён.
 - [~] `src/main.zig` — часть соответствующей подсистемы; полный исходный Rust-модуль не заменён.
 - [~] `src/pad.zig` — часть соответствующей подсистемы; полный исходный Rust-модуль не заменён.
-- [~] `src/texture.zig` — часть соответствующей подсистемы; полный исходный Rust-модуль не заменён.
+- [~] `src/texture.zig` — для tiled-строк до 256 элементов объединяет план и копирование на стеке без heap; крупнее — существующий heap-путь. Остальные Rust-текстуры не перенесены.
 - [~] `src/texture_layout.zig` — часть соответствующей подсистемы; полный исходный Rust-модуль не заменён.
 - [~] `src/xma.zig` — часть соответствующей подсистемы; полный исходный Rust-модуль не заменён.
 
@@ -415,3 +461,8 @@
 - Проверены альтернативы таблицы клавиш и парсера DXIL: эти варианты в
   локальных синтетических замерах были медленнее существующих, поэтому не
   включены в проект и не считаются завершённым переносом.
+
+- Текстура 128×128, три чередующихся запуска по 20 000 detile: до
+  25,9–26,4 мкс/вызов, новый stack-путь 20,3–26,5 мкс. Шум велик, выигрыш
+  по времени не доказан; одна аллокация для планирования исключена только
+  при ширине до 256 элементов. Это не измерение FPS.

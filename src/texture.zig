@@ -395,3 +395,28 @@ test "plan contiguous and non-contiguous runs" {
     try std.testing.expectEqual(Run{ .tiled = 4, .linear = 2, .len = 2 }, runs[1]);
     try std.testing.expectError(error.Invalid, planRuns(4, 1, 4, 8, 0, &pattern, runs[0..1]));
 }
+
+/// Plan and copy a small tiled subresource with stack-owned run storage.
+/// The call makes no heap allocation. All input ranges are validated by
+/// planRuns/walk before writes; caller can fall back when it returns zero.
+export fn larp_zig_walk_small(w: *const Walk, width: usize, tail_x: usize, src: [*]const u8, src_len: usize, dst: [*]u8, dst_len: usize, x_pattern: [*]const u32, x_len: usize, y_pattern: [*]const u32, y_len: usize, z_pattern: [*]const u32, z_len: usize, detile: bool) callconv(.C) u8 {
+    const max_width = 256;
+    if (width == 0 or width > max_width or w.linear != 0) return 0;
+    var storage: [max_width]Run = undefined;
+    const count = planRuns(width, w.element_bytes, w.block_width, w.alignment, tail_x, x_pattern[0..x_len], storage[0..width]) catch return 0;
+    walk(w.*, if (detile) .detile else .tile, src[0..src_len], dst[0..dst_len], storage[0..count], y_pattern[0..y_len], z_pattern[0..z_len]) catch return 0;
+    return 1;
+}
+
+test "small stack walk rejects invalid input without writing" {
+    const w = Walk{ .width_bytes = 4, .height = 1, .depth = 1, .first_slice = 0, .row_pitch = 4, .depth_pitch = 4, .element_bytes = 1, .mip_pitch = 4, .mip_offset = 0, .slice_size = 4, .block_width = 4, .block_height = 1, .block_depth = 1, .alignment = 4, .tail_y = 0, .thick = 0, .linear = 0 };
+    const src = [_]u8{ 1, 2, 3, 4 };
+    var dst = [_]u8{9} ** 4;
+    const x = [_]u32{ 0, 1, 2, 3 };
+    const yz = [_]u32{0};
+    try std.testing.expectEqual(@as(u8, 0), larp_zig_walk_small(&w, 257, 0, &src, src.len, &dst, dst.len, &x, x.len, &yz, yz.len, &yz, yz.len, true));
+    try std.testing.expectEqual(@as(u8, 0), larp_zig_walk_small(&w, 4, 0, &src, 3, &dst, dst.len, &x, x.len, &yz, yz.len, &yz, yz.len, true));
+    try std.testing.expectEqualSlices(u8, &.{ 9, 9, 9, 9 }, &dst);
+    try std.testing.expectEqual(@as(u8, 1), larp_zig_walk_small(&w, 4, 0, &src, src.len, &dst, dst.len, &x, x.len, &yz, yz.len, &yz, yz.len, true));
+    try std.testing.expectEqualSlices(u8, &src, &dst);
+}

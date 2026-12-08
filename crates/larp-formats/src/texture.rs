@@ -733,6 +733,45 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
+        #[cfg(feature = "zig-texture")]
+        let w = ZigWalk {
+            width_bytes: bytes,
+            height: m.height as usize,
+            depth: depth as usize,
+            first_slice: first as usize,
+            row_pitch,
+            depth_pitch,
+            element_bytes: n,
+            mip_pitch: m.pitch as usize,
+            mip_offset: m.offset as usize,
+            slice_size: self.slice_size as usize,
+            block_width: self.block[0] as usize,
+            block_height: self.block[1] as usize,
+            block_depth: self.block[2] as usize,
+            alignment: self.alignment as usize,
+            tail_y: m.tail.map_or(0, |tail| tail.y) as usize,
+            thick: usize::from(self.thick),
+            linear: usize::from(linear),
+        };
+        #[cfg(feature = "zig-texture")]
+        if !linear && m.width <= 256 {
+            // SAFETY: source and destination are exclusive slices; all
+            // patterns are valid slices. Zig plans into its own stack and
+            // validates every address before writing.
+            let copied = unsafe { larp_zig_walk_small(&w, m.width as usize,
+                m.tail.map_or(0, |tail| tail.x) as usize, src.as_ptr(), src.len(),
+                dst.as_mut_ptr(), dst.len(), self.pattern[0].as_ptr(), self.pattern[0].len(),
+                self.pattern[1].as_ptr(), self.pattern[1].len(), self.pattern[2].as_ptr(),
+                self.pattern[2].len(), DETILE) };
+            if copied != 0 {
+                #[cfg(test)]
+                {
+                    ZIG_WALK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ZIG_SMALL_WALK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+        }
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
         #[cfg(feature = "zig-texture")]
@@ -755,25 +794,6 @@ impl Layout {
         }
         #[cfg(feature = "zig-texture")]
         {
-            let w = ZigWalk {
-                width_bytes: bytes,
-                height: m.height as usize,
-                depth: depth as usize,
-                first_slice: first as usize,
-                row_pitch,
-                depth_pitch,
-                element_bytes: n,
-                mip_pitch: m.pitch as usize,
-                mip_offset: m.offset as usize,
-                slice_size: self.slice_size as usize,
-                block_width: self.block[0] as usize,
-                block_height: self.block[1] as usize,
-                block_depth: self.block[2] as usize,
-                alignment: self.alignment as usize,
-                tail_y: m.tail.map_or(0, |tail| tail.y) as usize,
-                thick: usize::from(self.thick),
-                linear: usize::from(linear),
-            };
             // Rust owns the non-overlapping input, output, run list and patterns.
             // Zig validates all calculated ranges before touching the output.
             let copied = unsafe {
@@ -834,6 +854,8 @@ struct CopyRun {
 
 #[cfg(all(test, feature = "zig-texture"))]
 static ZIG_WALK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(test, feature = "zig-texture"))]
+static ZIG_SMALL_WALK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "zig-texture")]
 #[repr(C)]
@@ -1049,6 +1071,10 @@ unsafe extern "C" {
     fn larp_zig_texture_pattern(kind: u32, element_log2: u32, block_log2: u32, out: *mut ZigPattern) -> u8;
     fn larp_zig_texture_format(dxgi: u32, out: *mut ZigFormat) -> u8;
     fn larp_zig_texture_layout(d: *const ZigDesc, out: *mut ZigLayout) -> u8;
+    fn larp_zig_walk_small(w: *const ZigWalk, width: usize, tail_x: usize,
+        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
+        x: *const u32, x_len: usize, y: *const u32, y_len: usize,
+        z: *const u32, z_len: usize, detile: bool) -> u8;
     fn larp_zig_walk(w: *const ZigWalk, src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize, runs: *const CopyRun, runs_len: usize, y_pattern: *const u32, y_len: usize, z_pattern: *const u32, z_len: usize, detile: bool) -> u8;
     fn larp_zig_spread(bits: *const u32, bits_len: usize, output: *mut u32, output_len: usize) -> u8;
     fn larp_zig_copy_runs(src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize, runs: *const CopyRun, run_count: usize, tiled_row: usize, linear_row: usize, detile: bool) -> u8;
@@ -1416,6 +1442,24 @@ mod zig_texture_metadata_tests {
 
     #[test]
     #[ignore = "benchmark"]
+    fn zig_small_texture_copy_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let desc = Desc { dimension: Dimension::Tex2d, width: 128, height: 128, depth: 1,
+            mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D };
+        let layout = Layout::new(&desc).unwrap();
+        let tiled = vec![42u8; layout.size as usize];
+        let mut linear = vec![0u8; 128 * 128 * 4];
+        let count = 20_000;
+        let start = Instant::now();
+        for _ in 0..count {
+            black_box(&layout).detile(black_box(&tiled), 0, 0, black_box(&mut linear), 512, 65536).unwrap();
+        }
+        black_box(linear);
+        println!("128x128 detile: {:.1} ns/call", start.elapsed().as_nanos() as f64 / count as f64);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
     fn zig_run_plan_allocation_benchmark() {
         use std::{hint::black_box, time::Instant};
         let desc = Desc { dimension: Dimension::Tex2d, width: 16384, height: 64, depth: 1,
@@ -1444,6 +1488,19 @@ mod zig_texture_metadata_tests {
             println!("{}: {:.1} ns/call", if old { "zeroed" } else { "uninitialized" },
                 start.elapsed().as_nanos() as f64 / iterations as f64);
         }
+    }
+
+    #[test]
+    fn small_tiled_copy_uses_zig_stack_path() {
+        let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 17, depth: 1,
+            mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D };
+        let layout = Layout::new(&desc).unwrap();
+        let tiled = vec![42u8; layout.size as usize];
+        let mut linear = vec![0u8; 256 * 17 * 4];
+        let before = ZIG_SMALL_WALK_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        layout.detile(&tiled, 0, 0, &mut linear, 1024, 1024 * 17).unwrap();
+        assert!(ZIG_SMALL_WALK_CALLS.load(std::sync::atomic::Ordering::Relaxed) > before);
+        assert!(linear.iter().all(|&v| v == 42));
     }
 
     #[test]
