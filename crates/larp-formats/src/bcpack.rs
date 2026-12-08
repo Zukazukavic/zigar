@@ -45,7 +45,7 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// that filled it, and is emptied when either changes.
 pub const IDENTITY: [&[u8]; 7] = [
     include_bytes!("bcpack.rs"),
-    include_bytes!("bcpack/avx2.rs"),
+    include_bytes!("../../../src/bcpack_avx2.zig"),
     BUILTIN,
     if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack.zig") } else { b"rust-plain-bcpack" },
     if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack_lanes.zig") } else { b"rust-scalar-lanes" },
@@ -2073,7 +2073,7 @@ mod tests {
                     let zig = time(&mut |o| {
                         assert!(zig_lanes(t, widths, per, blocks, std::hint::black_box(&src), o));
                     });
-                    println!("BC{bc} {name}: Zig scalar {:.1} ns/block, Rust AVX2 {:.1} ns/block",
+                    println!("BC{bc} {name}: Zig scalar {:.1} ns/block, Zig AVX2 {:.1} ns/block",
                         zig * 1e9 / blocks as f64, fast * 1e9 / blocks as f64);
                 }
                 all_scalar += scalar;

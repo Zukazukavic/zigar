@@ -17,6 +17,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(texture_tests).step);
+    const avx2_abi_tests = b.addTest(.{
+        .root_source_file = b.path("src/bcpack_avx2.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(avx2_abi_tests).step);
     const frontend_tests = b.addTest(.{
         .root_source_file = b.path("src/frontend.zig"),
         .target = target,
