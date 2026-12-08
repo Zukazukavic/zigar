@@ -15,6 +15,7 @@
 const std = @import("std");
 comptime {
     _ = @import("texture_layout.zig");
+    _ = @import("texture_residency.zig");
     _ = @import("xma.zig");
     _ = @import("bcpack.zig");
     _ = @import("bcpack_lanes.zig");
@@ -23,6 +24,7 @@ comptime {
 }
 test {
     _ = @import("texture_layout.zig");
+    _ = @import("texture_residency.zig");
     _ = @import("xma.zig");
     _ = @import("bcpack.zig");
     _ = @import("bcpack_lanes.zig");
@@ -392,46 +394,4 @@ test "plan contiguous and non-contiguous runs" {
     try std.testing.expectEqual(Run{ .tiled = 0, .linear = 0, .len = 2 }, runs[0]);
     try std.testing.expectEqual(Run{ .tiled = 4, .linear = 2, .len = 2 }, runs[1]);
     try std.testing.expectError(error.Invalid, planRuns(4, 1, 4, 8, 0, &pattern, runs[0..1]));
-}
-
-/// One mip's footprint, for calculating the bytes resident from a given mip.
-pub const MipFootprint = extern struct { offset: u64, pitch: u32, rows: u32, tail: u32 };
-pub const BytesFrom = extern struct {
-    first: u32,
-    declared_mips: u32,
-    slices: u32,
-    thick: u32,
-    dimension_3d: u32,
-    samples: u32,
-    element_bytes: u32,
-    size: u64,
-    alignment: u64,
-};
-
-pub fn residentBytes(input: BytesFrom, mips: []const MipFootprint) error{Invalid}!u64 {
-    if (input.first == 0 or input.slices != 1 or input.thick != 0 or input.dimension_3d != 0 or input.samples != 1 or input.first >= input.declared_mips) return input.size;
-    if (input.first >= mips.len) return error.Invalid;
-    var largest: u64 = 0;
-    for (mips[input.first..]) |mip| {
-        const end = if (mip.tail != 0) input.alignment else blk: {
-            const area = std.math.mul(u64, mip.pitch, mip.rows) catch return error.Invalid;
-            const bytes = std.math.mul(u64, area, input.element_bytes) catch return error.Invalid;
-            break :blk std.math.add(u64, mip.offset, bytes) catch return error.Invalid;
-        };
-        largest = @max(largest, end);
-    }
-    return @min(largest, input.size);
-}
-
-export fn larp_zig_texture_bytes_from(input: *const BytesFrom, mips: [*]const MipFootprint, len: usize, output: *u64) callconv(.C) u8 {
-    output.* = residentBytes(input.*, mips[0..len]) catch return 0;
-    return 1;
-}
-
-test "resident mip bytes respect tail and whole texture cases" {
-    const mips = [_]MipFootprint{ .{ .offset = 256, .pitch = 16, .rows = 4, .tail = 0 }, .{ .offset = 0, .pitch = 4, .rows = 4, .tail = 1 } };
-    var request = BytesFrom{ .first = 1, .declared_mips = 2, .slices = 1, .thick = 0, .dimension_3d = 0, .samples = 1, .element_bytes = 4, .size = 512, .alignment = 256 };
-    try std.testing.expectEqual(@as(u64, 256), try residentBytes(request, &mips));
-    request.slices = 2;
-    try std.testing.expectEqual(@as(u64, 512), try residentBytes(request, &mips));
 }

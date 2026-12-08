@@ -69,7 +69,7 @@ jobs:
         run: |
           $base = Join-Path $env:RUNNER_TEMP 'baseline\larp.exe'
           $zig = Join-Path $env:GITHUB_WORKSPACE 'target\release\larp.exe'
-          $cases = @(@('--help'), @('--version'), @('run', '--help'), @('translate', '--help'), @('precompile', '--help'))
+          $cases = @(@('--help'), @('--version'), @('run', '--help'), @('translate', '--help'), @('precompile', '--help'), @('config'), @('inspect', '__larp_missing_test_file__.exe'))
           foreach ($argsForCase in $cases) {
             $baseOut = Join-Path $env:RUNNER_TEMP 'baseline-out.txt'
             $baseErr = Join-Path $env:RUNNER_TEMP 'baseline-err.txt'
@@ -86,9 +86,16 @@ jobs:
             if ($actualStatus -ne $expectedStatus -or $actual -cne $expected -or $actualErr -cne $expectedErr) {
               Write-Host "Baseline ($expectedStatus): $expected $expectedErr"
               Write-Host "Zig ($actualStatus): $actual $actualErr"
+              $detail = "case=$argsForCase; baseline status=$expectedStatus; Zig status=$actualStatus; baseline stdout=$expected; Zig stdout=$actual; baseline stderr=$expectedErr; Zig stderr=$actualErr"
+              $detail = $detail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error::$detail"
               throw "CLI mismatch: $argsForCase"
             }
           }
+          # The final parity case intentionally exits nonzero. PowerShell's
+          # Actions wrapper propagates LASTEXITCODE even after a successful
+          # comparison, so clear it only after all cases have matched.
+          $global:LASTEXITCODE = 0
 
       - name: Assemble package using the upstream release
         shell: pwsh

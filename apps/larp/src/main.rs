@@ -214,7 +214,15 @@ struct MainCallbacks {
     parse: extern "C" fn(*mut MainContext) -> u32,
     translate_setup: extern "C" fn(*mut MainContext),
     run_setup: extern "C" fn(*mut MainContext),
-    execute: extern "C" fn(*mut MainContext),
+    inspect: extern "C" fn(*mut MainContext),
+    census: extern "C" fn(*mut MainContext),
+    lib_exports: extern "C" fn(*mut MainContext),
+    shader_info: extern "C" fn(*mut MainContext),
+    translate: extern "C" fn(*mut MainContext),
+    run: extern "C" fn(*mut MainContext),
+    config: extern "C" fn(*mut MainContext),
+    nvprofile: extern "C" fn(*mut MainContext),
+    precompile: extern "C" fn(*mut MainContext),
 }
 
 #[cfg(feature = "zig-texture")]
@@ -225,30 +233,40 @@ struct MainContext {
 
 #[cfg(feature = "zig-texture")]
 unsafe extern "C" {
-    fn larp_zig_main(context: *mut MainContext, callbacks: *const MainCallbacks);
+    fn larp_zig_main(context: *mut MainContext, callbacks: *const MainCallbacks) -> bool;
 }
 
 #[cfg(feature = "zig-texture")]
-fn main_flags(command: &Command) -> u32 {
+fn main_tag(command: &Command) -> u32 {
     match command {
-        Command::Translate { .. } => 1,
-        Command::Run { execute: true, .. } => 2,
-        _ => 0,
+        Command::Inspect { .. } => 1,
+        Command::Census { .. } => 2,
+        Command::LibExports { .. } => 3,
+        Command::ShaderInfo { .. } => 4,
+        Command::Translate { .. } => 5,
+        Command::Run { execute, .. } => 6 | if *execute { 0x100 } else { 0 },
+        Command::Config => 7,
+        Command::Nvprofile => 8,
+        Command::Precompile { .. } => 9,
     }
 }
 
 #[cfg(all(test, feature = "zig-texture"))]
 #[test]
-fn zig_main_command_setup_flags() {
-    for (args, flags) in [
-        (vec!["larp", "config"], 0),
-        (vec!["larp", "translate"], 1),
-        (vec!["larp", "run", "game.exe"], 0),
-        (vec!["larp", "run", "game.exe", "--execute"], 2),
-        (vec!["larp", "precompile"], 0),
+fn zig_main_command_tags() {
+    for (args, tag) in [
+        (vec!["larp", "inspect", "game.exe"], 1),
+        (vec!["larp", "census"], 2),
+        (vec!["larp", "lib-exports", "lib.a"], 3),
+        (vec!["larp", "shader-info"], 4),
+        (vec!["larp", "translate"], 5),
+        (vec!["larp", "run", "game.exe"], 6),
+        (vec!["larp", "run", "game.exe", "--execute"], 0x106),
+        (vec!["larp", "config"], 7),
+        (vec!["larp", "nvprofile"], 8),
+        (vec!["larp", "precompile"], 9),
     ] {
-        let cli = Cli::try_parse_from(args).expect("valid command");
-        assert_eq!(main_flags(&cli.command), flags);
+        assert_eq!(main_tag(&Cli::try_parse_from(args).expect("valid command").command), tag);
     }
 }
 
@@ -257,26 +275,51 @@ fn main() -> Result<()> {
     extern "C" fn initialize(_: *mut MainContext) { init(); }
     extern "C" fn parse(context: *mut MainContext) -> u32 {
         let command = Cli::parse().command;
-        let flags = main_flags(&command);
+        let tag = main_tag(&command);
         // SAFETY: Zig invokes callbacks synchronously with our live context.
         unsafe { (*context).command = Some(command); }
-        flags
+        tag
     }
     extern "C" fn translate(_: *mut MainContext) { prepare_translation(); }
     extern "C" fn run(_: *mut MainContext) { prepare_run(); }
-    extern "C" fn execute(context: *mut MainContext) {
-        // SAFETY: the context remains live for this synchronous call; parse
-        // stores a command before Zig invokes execute.
-        let context = unsafe { &mut *context };
-        context.result = Some(execute_command(context.command.take().expect("command parsed")));
+    // These callbacks bridge Zig's dispatch to Rust's typed arguments. A
+    // tag/variant mismatch is returned as an error rather than unwinding
+    // through the C ABI.
+    macro_rules! command_callback {
+        ($name:ident, $pattern:pat => $body:expr) => {
+            extern "C" fn $name(context: *mut MainContext) {
+                // SAFETY: Zig calls synchronously with our live context.
+                let context = unsafe { &mut *context };
+                context.result = Some(match context.command.take() {
+                    Some($pattern) => $body,
+                    _ => Err(anyhow::anyhow!("Zig command tag mismatch")),
+                });
+            }
+        };
     }
-    let callbacks = MainCallbacks { init: initialize, parse, translate_setup: translate, run_setup: run, execute };
+    command_callback!(inspect_cb, Command::Inspect { file, imports, exports } => inspect::run(&file, imports, exports));
+    command_callback!(census_cb, Command::Census { paths, strict, missing } => census::run(paths, strict, missing));
+    command_callback!(lib_exports_cb, Command::LibExports { lib, list } => inspect::lib_exports(&lib, list));
+    command_callback!(shader_info_cb, Command::ShaderInfo { paths, verbose, disasm } => shader::run(paths, verbose || disasm, disasm));
+    command_callback!(translate_cb, Command::Translate { paths, validate, pipelines, list, jobs, conservative } => translate::run(paths, validate, pipelines, list, jobs, conservative));
+    command_callback!(run_cb, Command::Run { exe, unimplemented, strict, execute, console, stream_budget, card_budget, title_args } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args));
+    command_callback!(config_cb, Command::Config => show_config());
+    command_callback!(nvprofile_cb, Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()));
+    command_callback!(precompile_cb, Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs));
+    let callbacks = MainCallbacks {
+        init: initialize, parse, translate_setup: translate, run_setup: run,
+        inspect: inspect_cb, census: census_cb, lib_exports: lib_exports_cb,
+        shader_info: shader_info_cb, translate: translate_cb, run: run_cb,
+        config: config_cb, nvprofile: nvprofile_cb, precompile: precompile_cb,
+    };
     let mut context = MainContext { command: None, result: None };
     // SAFETY: Zig only calls these functions synchronously and retains no pointers.
-    unsafe { larp_zig_main(&mut context, &callbacks); }
-    context.result.expect("command executed")
+    let accepted = unsafe { larp_zig_main(&mut context, &callbacks) };
+    anyhow::ensure!(accepted, "invalid Zig command tag");
+    context.result.ok_or_else(|| anyhow::anyhow!("Zig did not dispatch a command"))?
 }
 
+#[cfg(not(feature = "zig-texture"))]
 fn execute_command(command: Command) -> Result<()> {
     match command {
         Command::Inspect {

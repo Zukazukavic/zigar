@@ -625,6 +625,14 @@ impl Layout {
     /// another texture right behind them. All of the layout where slices
     /// follow each other (each holds its whole chain).
     pub fn bytes_from(&self, first: u32) -> u64 {
+        // No mip footprints are needed in these common cases. In particular,
+        // do not construct and copy a C-layout array merely to return size.
+        if first == 0 || self.slices != 1 || self.thick
+            || self.desc.dimension == Dimension::Tex3d || self.desc.samples != 1
+            || first >= self.desc.mips
+        {
+            return self.size;
+        }
         #[cfg(feature = "zig-texture")]
         if let Some(bytes) = zig_bytes_from(self, first) { return bytes; }
         self.bytes_from_rust(first)
@@ -1366,11 +1374,37 @@ mod zig_texture_metadata_tests {
                             let Ok(layout) = Layout::new(&d) else { continue };
                             for first in 0..=8 {
                                 assert_eq!(zig_bytes_from(&layout, first), Some(layout.bytes_from_rust(first)), "{d:?} first={first}");
+                                assert_eq!(layout.bytes_from(first), layout.bytes_from_rust(first), "fast path: {d:?} first={first}");
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Compares the new whole-layout shortcut against the previous Zig FFI
+    /// path. Run explicitly in release mode; timings are not correctness tests.
+    #[test]
+    #[ignore = "benchmark"]
+    fn resident_bytes_fast_path_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let desc = Desc { dimension: Dimension::Tex2d, width: 1024, height: 512, depth: 1,
+            mips: 10, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D };
+        let layout = Layout::new(&desc).unwrap();
+        let count = 1_000_000;
+        for name in ["old Zig FFI", "fast path"] {
+            let start = Instant::now();
+            let mut result = 0u64;
+            for _ in 0..count {
+                let layout = black_box(&layout);
+                let first = black_box(0);
+                result ^= if name == "old Zig FFI" {
+                    zig_bytes_from(layout, first).unwrap()
+                } else { layout.bytes_from(first) };
+            }
+            black_box(result);
+            println!("{name}: {:.2} ns/call", start.elapsed().as_nanos() as f64 / count as f64);
         }
     }
 

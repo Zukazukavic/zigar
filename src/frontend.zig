@@ -2,9 +2,11 @@
 const std = @import("std");
 comptime {
     _ = @import("main.zig");
+    _ = @import("pe_version.zig");
 }
 test {
     _ = @import("main.zig");
+    _ = @import("pe_version.zig");
 }
 
 /// Check the same Windows filename restrictions as host_name::valid.
