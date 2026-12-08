@@ -1,0 +1,89 @@
+name: Experimental Windows package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/ec115122-zigar]
+    paths:
+      - '.github/workflows/windows-experimental.yml'
+      - 'src/**'
+      - 'crates/**'
+      - 'apps/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Zig
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP\zig" --no-save --no-audit --no-fund @ryoppippi/zig-win32-x64@0.14.0-dev.2456
+          if ($LASTEXITCODE -ne 0) { throw 'Zig installation failed' }
+          $zig = Join-Path $env:RUNNER_TEMP 'zig\node_modules\@ryoppippi\zig-win32-x64\zig.exe'
+          if (-not (Test-Path $zig)) { throw "Zig executable not found: $zig" }
+          "ZIG=$zig" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Check toolchains and Zig tests
+        shell: pwsh
+        run: |
+          & $env:ZIG version
+          & $env:ZIG build test
+          if ($LASTEXITCODE -ne 0) { throw 'Zig tests failed' }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain unavailable' }
+      - name: Texture tests, original and Zig
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-formats --test texture_copy_parity
+          if ($LASTEXITCODE -ne 0) { throw 'Rust texture tests failed' }
+          cargo test --locked -p larp-formats --features zig-texture
+          if ($LASTEXITCODE -ne 0) { throw 'Zig texture tests failed' }
+      - name: Build experimental executable
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p larp --features zig-texture
+          if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
+          if (-not (Test-Path target\release\larp.exe)) { throw 'Missing built executable' }
+      - name: Assemble package using the upstream release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'Larp-dilih-1.2.4.zip'
+          gh release download v1.2.4 --repo RicerBoy/DropItLikeItsHot --pattern 'Larp-dilih-1.2.4.zip' --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream release download failed' }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '9a0c2aebd2b0b2937f63bfb5e348c13a8b1284774b878312fede55214b06ca5e') { throw 'Unexpected upstream archive SHA-256' }
+          $folder = Join-Path $env:RUNNER_TEMP 'package'
+          Expand-Archive -LiteralPath $zip -DestinationPath $folder
+          $executables = @(Get-ChildItem -LiteralPath $folder -Filter larp.exe -Recurse -File | Where-Object { $_.Directory.Name -eq 'bin' })
+          if ($executables.Count -ne 1) { throw "Expected exactly one bin/larp.exe, found $($executables.Count)" }
+          $root = $executables[0].Directory.Parent.FullName
+          if (-not (Test-Path (Join-Path $root 'larp-launcher.exe'))) { throw 'Upstream launcher missing' }
+          Copy-Item -Force target\release\larp.exe $executables[0].FullName
+          @(
+            'EXPERIMENTAL: Zig texture implementation; not tested in game or on a physical GPU.'
+            'Based on DropItLikeItsHot v1.2.4; original runtime and launcher.'
+            "Source: https://github.com/Zukazukavic/zigar/tree/$env:GITHUB_SHA"
+            "Commit: $env:GITHUB_SHA"
+          ) | Set-Content -Encoding utf8 (Join-Path $root 'ZIGAR-BUILD.txt')
+          @(
+            'The corresponding source for this modified build is available at:'
+            "https://github.com/Zukazukavic/zigar/tree/$env:GITHUB_SHA"
+            'See LICENSE and CREDITS.md in this package and the source tree for license information.'
+          ) | Set-Content -Encoding utf8 (Join-Path $root 'SOURCE-OFFER.txt')
+          Compress-Archive -Path (Join-Path $root '*') -DestinationPath 'zigar-experimental-windows-x64.zip' -CompressionLevel Optimal
+          Get-FileHash 'zigar-experimental-windows-x64.zip' -Algorithm SHA256 | Format-List
+      - name: Upload experimental package
+        uses: actions/upload-artifact@v4
+        with:
+          name: zigar-experimental-windows-x64
+          path: zigar-experimental-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7

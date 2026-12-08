@@ -706,6 +706,40 @@ impl Layout {
             }
             runs.push(CopyRun { tiled: first_tiled, linear: first_linear, len: bytes - first_linear });
         }
+        #[cfg(feature = "zig-texture")]
+        {
+            let w = ZigWalk {
+                width_bytes: bytes,
+                height: m.height as usize,
+                depth: depth as usize,
+                first_slice: first as usize,
+                row_pitch,
+                depth_pitch,
+                element_bytes: n,
+                mip_pitch: m.pitch as usize,
+                mip_offset: m.offset as usize,
+                slice_size: self.slice_size as usize,
+                block_width: self.block[0] as usize,
+                block_height: self.block[1] as usize,
+                block_depth: self.block[2] as usize,
+                alignment: self.alignment as usize,
+                tail_y: m.tail.map_or(0, |tail| tail.y) as usize,
+                thick: usize::from(self.thick),
+                linear: usize::from(linear),
+            };
+            // Rust owns the non-overlapping input, output, run list and patterns.
+            // Zig validates all calculated ranges before touching the output.
+            let copied = unsafe {
+                larp_zig_walk(&w, src.as_ptr(), src.len(), dst.as_mut_ptr(), dst.len(),
+                    runs.as_ptr(), runs.len(), self.pattern[1].as_ptr(), self.pattern[1].len(),
+                    self.pattern[2].as_ptr(), self.pattern[2].len(), DETILE)
+            };
+            if copied != 0 {
+                #[cfg(test)]
+                ZIG_WALK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+        }
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them as fixed-size chunks.
         let (body, last) = runs.split_at(runs.len().saturating_sub(1));
@@ -751,8 +785,34 @@ struct CopyRun {
     len: usize,
 }
 
+#[cfg(all(test, feature = "zig-texture"))]
+static ZIG_WALK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigWalk {
+    width_bytes: usize,
+    height: usize,
+    depth: usize,
+    first_slice: usize,
+    row_pitch: usize,
+    depth_pitch: usize,
+    element_bytes: usize,
+    mip_pitch: usize,
+    mip_offset: usize,
+    slice_size: usize,
+    block_width: usize,
+    block_height: usize,
+    block_depth: usize,
+    alignment: usize,
+    tail_y: usize,
+    thick: usize,
+    linear: usize,
+}
+
 #[cfg(feature = "zig-texture")]
 unsafe extern "C" {
+    fn larp_zig_walk(w: *const ZigWalk, src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize, runs: *const CopyRun, runs_len: usize, y_pattern: *const u32, y_len: usize, z_pattern: *const u32, z_len: usize, detile: bool) -> u8;
     fn larp_zig_spread(bits: *const u32, bits_len: usize, output: *mut u32, output_len: usize) -> u8;
     fn larp_zig_copy_runs(src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize, runs: *const CopyRun, run_count: usize, tiled_row: usize, linear_row: usize, detile: bool) -> u8;
 }
@@ -950,6 +1010,36 @@ mod zig_spread_tests {
                         assert_eq!(spread(&bits), expected, "kind={kind}, element={element_log2}, block={block_log2}, bits={bits:?}");
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "zig-texture"))]
+mod zig_walk_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn traversal_executes_in_zig_for_linear_tiled_and_thick_3d() {
+        for (dimension, swizzle) in [(Dimension::Tex2d, Swizzle::LINEAR),
+            (Dimension::Tex2d, Swizzle::SW_64KB_D), (Dimension::Tex3d, Swizzle::SW_64KB_S)] {
+            let d = Desc { dimension, width: 65, height: 13, depth: 3, mips: 4,
+                element_bytes: 4, block: 1, samples: 1, swizzle };
+            let layout = Layout::new(&d).unwrap();
+            for mip in 0..d.mips {
+                let m = &layout.mips[mip as usize];
+                let row = m.width as usize * d.element_bytes as usize;
+                let plane = row * m.height as usize;
+                let input = vec![17; plane * m.depth as usize];
+                let mut tiled = vec![0; layout.size as usize];
+                let before = ZIG_WALK_CALLS.load(Ordering::Relaxed);
+                layout.tile(&mut tiled, mip, 0, &input, row, plane).unwrap();
+                assert_eq!(ZIG_WALK_CALLS.load(Ordering::Relaxed), before + 1, "{d:?} mip {mip}");
+                let mut output = vec![0; input.len()];
+                layout.detile(&tiled, mip, 0, &mut output, row, plane).unwrap();
+                assert_eq!(ZIG_WALK_CALLS.load(Ordering::Relaxed), before + 2);
+                assert_eq!(input, output);
             }
         }
     }
