@@ -229,11 +229,40 @@ fn run(comptime N: usize, comptime PER: usize, models: *const [128]Model, widths
     }
     return true;
 }
-export fn larp_candidate_avx2(models: *const [128]Model, widths: [*]const u8, n: usize, per: usize, blocks: usize, src: [*]const u8, src_len: usize, out: [*]u8, out_len: usize) callconv(.C) u8 {
+export fn larp_zig_bcpack_avx2(models: *const [128]Model, widths: [*]const u8, n: usize, per: usize, blocks: usize, src: [*]const u8, src_len: usize, out: [*]u8, out_len: usize) callconv(.C) u8 {
     const ok = switch (n) {
         12 => if (per == 1) run(12, 1, models, widths[0..12], blocks, src[0..src_len], out[0..out_len]) else if (per == 2) run(12, 2, models, widths[0..12], blocks, src[0..src_len], out[0..out_len]) else false,
         16 => if (per == 2) run(16, 2, models, widths[0..16], blocks, src[0..src_len], out[0..out_len]) else false,
         else => false,
     };
     return @intFromBool(ok);
+}
+
+/// Fill the compact per-model tables. The caller invokes this only after
+/// detecting AVX2, because this translation unit targets Haswell.
+export fn larp_zig_bcpack_avx2_models(freq: *const [128][9]u32, starts: *const [128][10]u32, out: *[128]Model) callconv(.C) void {
+    for (0..128) |m| {
+        const mt = &out[m];
+        mt.* = std.mem.zeroes(Model);
+        for (0..m / 16 + 2) |b| {
+            if (b == 0) {
+                mt.buckets[b].start = 1;
+                mt.buckets[b].freq = @truncate(freq[m][0] - 1);
+            } else {
+                mt.buckets[b].start = @truncate(starts[m][b]);
+                mt.buckets[b].freq = @truncate(freq[m][b]);
+                mt.buckets[b].base = @as(u16, 1) << @intCast(b - 1);
+                mt.buckets[b].recip = ((@as(u64, 1) << 32) + freq[m][b] - 1) / freq[m][b];
+            }
+        }
+        mt.start = starts[m];
+        for (0..256) |window| {
+            const first: u32 = @as(u32, @intCast(window)) << 8;
+            var idx: usize = 0;
+            for (starts[m][1..]) |start| if (start <= first) {
+                idx += 1;
+            };
+            mt.win[window] = @as(u8, @intCast(idx)) | if (starts[m][idx + 1] <= first + 255) @as(u8, 0x80) else 0;
+        }
+    }
 }

@@ -21,7 +21,7 @@ fn main() {
     let zig = env::var_os("ZIG").unwrap_or_else(|| "zig".into());
     let avx_lib = out.join(if target.contains("windows") { "larp_zig_avx2.lib" } else { "liblarp_zig_avx2.a" });
     let status = Command::new(&zig).arg("build-lib").arg("../../src/bcpack_avx2.zig")
-        .args(["-O", "ReleaseFast", "-target", zig_target, "-mcpu=haswell"])
+        .args(["-O", "ReleaseFast", "-target", zig_target, "-mcpu=baseline+avx2"])
         .args(if target.contains("linux") { &["-fPIC"][..] } else { &[][..] })
         .arg(format!("-femit-bin={}", avx_lib.display()))
         .status().expect("could not run Zig: install Zig 0.14.0-dev.2456 or set ZIG");

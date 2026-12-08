@@ -2081,7 +2081,7 @@ mod tests {
                         zig * 1e9 / blocks as f64, fast * 1e9 / blocks as f64);
                 }
                 let candidate = time(&mut |o| avx2::candidate(t, widths, per, blocks, std::hint::black_box(&src), o).unwrap());
-                println!("CANDIDATE BC{bc} {name}: {:.1} ns/block, ratio {:.2}", candidate * 1e9 / blocks as f64, candidate / fast);
+                println!("::notice title=Zig AVX2::BC{bc} {name}: {:.1} ns/block, ratio {:.2}", candidate * 1e9 / blocks as f64, candidate / fast);
                 all_scalar += scalar;
                 all_avx2 += fast;
                 println!(
