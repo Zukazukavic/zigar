@@ -43,10 +43,13 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 3] = [
+pub const IDENTITY: [&[u8]; 6] = [
     include_bytes!("bcpack.rs"),
     include_bytes!("bcpack/avx2.rs"),
     BUILTIN,
+    if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack.zig") } else { b"rust-plain-bcpack" },
+    if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack_lanes.zig") } else { b"rust-scalar-lanes" },
+    if cfg!(feature = "zig-texture") { include_bytes!("../../../src/bcpack_bc6.zig") } else { b"rust-bc6" },
 ];
 
 /// Bytes of the table file (see [`Tables::parse`]).
@@ -61,18 +64,21 @@ pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
 
 /// Endpoints and indices of BC1, BC3, BC4 and BC5: small unsigned values,
 /// summed per element modulo the element's width.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Plain {
     ep: [u8; 8],
     ix: [u8; 32],
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Bc6Ep {
     /// Endpoint 0 R G B, then endpoints 1-3, left-aligned and biased.
     e: [[u16; 3]; 4],
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Bc6Ix {
     mode: u8,
@@ -328,8 +334,23 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     if avx2::on() {
         avx2::lanes(tables, widths, per, blocks, src, &mut records)?;
     } else {
-        let mut next = src.iter().copied();
-        lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+        #[cfg(feature = "zig-texture")]
+        if !zig_lanes(tables, widths, per, blocks, src, &mut records) {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
+        #[cfg(not(feature = "zig-texture"))]
+        {
+            let mut next = src.iter().copied();
+            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+        }
+    }
+    #[cfg(feature = "zig-texture")]
+    if matches!(bc, 1 | 3 | 4 | 5) && zig_plain(bc, &records, dst, tables) {
+        return Ok(());
+    }
+    #[cfg(feature = "zig-texture")]
+    if bc == 6 && zig_bc6(&records, dst, &tables.bc6) {
+        return Ok(());
     }
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
@@ -341,6 +362,69 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
+    }
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigLaneTables {
+    freq: *const [[u32; BUCKETS]; MODELS],
+    start: *const [[u32; BUCKETS + 1]; MODELS],
+    bucket: *const [[u8; 256]; MODELS],
+    recip: *const [[u64; BUCKETS]; MODELS],
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_lanes(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], records: &mut [u8]) -> bool {
+    let tables = ZigLaneTables { freq: &t.freq, start: &t.start, bucket: &*t.bucket, recip: &t.recip };
+    // All pointers refer to valid borrowed buffers for the duration of this call.
+    unsafe { larp_zig_bcpack_lanes(&tables, widths.as_ptr(), widths.len(), per, blocks,
+        src.as_ptr(), src.len(), records.as_mut_ptr(), records.len()) != 0 }
+}
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigBc6Entry { ep: Bc6Ep, ix: Bc6Ix }
+
+#[cfg(feature = "zig-texture")]
+#[repr(C)]
+struct ZigBc6Runs { ptr: *const Run, len: usize }
+
+#[cfg(feature = "zig-texture")]
+fn zig_bc6(records: &[u8], out: &mut [u8], dictionary: &[(Bc6Ep, Bc6Ix)]) -> bool {
+    // Rust tuples have no stable C layout: copy into explicitly C-layout entries.
+    let entries: Vec<ZigBc6Entry> = dictionary.iter().map(|&(ep, ix)| ZigBc6Entry { ep, ix }).collect();
+    let layouts: [ZigBc6Runs; 15] = std::array::from_fn(|i| ZigBc6Runs {
+        ptr: BC6_LAYOUT[i].as_ptr(), len: BC6_LAYOUT[i].len(),
+    });
+    // These disjoint borrows and C-layout structures remain valid for the call.
+    unsafe { larp_zig_bcpack_bc6(records.as_ptr(), records.len(), out.as_mut_ptr(), out.len(),
+        entries.as_ptr(), entries.len(), &layouts, &ANCHOR2) != 0 }
+}
+
+#[cfg(feature = "zig-texture")]
+unsafe extern "C" {
+    fn larp_zig_bcpack_bc6(records: *const u8, records_len: usize, out: *mut u8, out_len: usize,
+        dictionary: *const ZigBc6Entry, dictionary_len: usize, layouts: *const [ZigBc6Runs; 15],
+        anchors: *const [u8; 64]) -> u8;
+    fn larp_zig_bcpack_lanes(tables: *const ZigLaneTables, widths: *const u8, widths_len: usize,
+        per: usize, blocks: usize, src: *const u8, src_len: usize, records: *mut u8, records_len: usize) -> u8;
+    fn larp_zig_bcpack_plain(
+        bc: u8, records: *const u8, records_len: usize, out: *mut u8, out_len: usize,
+        dictionary: *const Plain, dictionary_len: usize,
+        rank1: *const [u8; 256], rank3a: *const [u8; 64], rank3c: *const [u8; 256],
+        rank4: *const [u8; 64], rank5: *const [u8; 64],
+    ) -> u8;
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_plain(bc: u8, records: &[u8], out: &mut [u8], t: &Tables) -> bool {
+    let dictionary = match bc { 1 => &t.bc1, 3 => &t.bc3, 4 => &t.bc4, 5 => &t.bc5, _ => return false };
+    // The borrowed buffers and rank tables are valid, C-layout Plain matches
+    // Zig's extern struct, and Rust ensures output cannot overlap inputs.
+    unsafe {
+        larp_zig_bcpack_plain(bc, records.as_ptr(), records.len(), out.as_mut_ptr(), out.len(),
+            dictionary.as_ptr(), dictionary.len(), &t.rank1, &t.rank3a, &t.rank3c, &t.rank4, &t.rank5) != 0
     }
 }
 
@@ -1007,6 +1091,7 @@ const BC6_CODE: [(u64, u32); 15] = [
 
 /// A run of the public BC6H layout: `len` bits of channel `ch` (0-2; 3 is
 /// the partition) of endpoint `ep`, from bit `first` up.
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Run {
     ch: u8,
@@ -1519,6 +1604,136 @@ mod tests {
         (6, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
         (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     ];
+
+    /// Compare complete Zig block reconstruction with the original Rust path,
+    /// including dictionary references and history wrap-around at 256 blocks.
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_plain_matches_rust_for_all_supported_formats() {
+        for tables in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            for (bc, widths, per) in LAYOUTS {
+                if bc == 6 || bc == 7 { continue; }
+                for blocks in [1, 2, 17, 255, 256, 257, 1000] {
+                    let records = random_records(widths, per, blocks, false).concat();
+                    let stride = widths.len() * per;
+                    let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+                    let mut expected = vec![0u8; blocks * bytes];
+                    let mut actual = vec![0xa5u8; blocks * bytes];
+                    let inputs = records.chunks_exact(stride);
+                    let output = expected.chunks_exact_mut(bytes);
+                    match bc {
+                        1 => plain(inputs, output, &tables.bc1, &BC1, |s| bc1_residual(&tables, s), bc1_pack),
+                        3 => plain(inputs, output, &tables.bc3, &BC3, |s| bc3_residual(&tables, s), bc3_pack),
+                        4 => plain(inputs, output, &tables.bc4, &BC4, |s| bc4_residual(&tables, s), bc4_pack),
+                        5 => plain(inputs, output, &tables.bc5, &BC5, |s| bc5_residual(&tables, s), bc5_pack),
+                        _ => unreachable!(),
+                    }.unwrap();
+                    assert!(zig_plain(bc, &records, &mut actual, &tables));
+                    assert_eq!(actual, expected, "BC{bc}, {blocks} blocks");
+                    let mut unchanged = vec![0x5a; blocks * bytes];
+                    assert!(!zig_plain(bc, &records[..records.len() - 1], &mut unchanged, &tables));
+                    assert!(unchanged.iter().all(|&v| v == 0x5a));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn decode_with_zig_plain_matches_rust_from_compressed_stream() {
+        let mut rng = Rng(0x5aa5_1234_789a_bcde);
+        for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            for (bc, widths, per) in LAYOUTS {
+                if !matches!(bc, 1 | 3 | 4 | 5) { continue; }
+                for blocks in [1, 17, 257, 1000] {
+                    let (src, records) = random_stream(&t, widths, per, blocks, false, &mut rng);
+                    let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+                    let mut expected = vec![0; blocks * bytes];
+                    let input = records.chunks_exact(widths.len() * per);
+                    let output = expected.chunks_exact_mut(bytes);
+                    match bc {
+                        1 => plain(input, output, &t.bc1, &BC1, |s| bc1_residual(&t, s), bc1_pack),
+                        3 => plain(input, output, &t.bc3, &BC3, |s| bc3_residual(&t, s), bc3_pack),
+                        4 => plain(input, output, &t.bc4, &BC4, |s| bc4_residual(&t, s), bc4_pack),
+                        5 => plain(input, output, &t.bc5, &BC5, |s| bc5_residual(&t, s), bc5_pack),
+                        _ => unreachable!(),
+                    }.unwrap();
+                    let mut actual = vec![0; expected.len()];
+                    decode(bc, &src, &mut actual, &t).unwrap();
+                    assert_eq!(actual, expected, "BC{bc}, {blocks} blocks");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_bc6_matches_original_across_modes_and_history() {
+        let mut rng = Rng(0x9123_4567_89ab_cdef);
+        for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            for blocks in [1, 2, 17, 255, 256, 257, 1000] {
+                for mode in 1..=14u8 {
+                    let mut records: Vec<u8> = (0..blocks * 32).map(|_| rng.next() as u8).collect();
+                    for record in records.chunks_exact_mut(32) { record[30] = mode - 1; }
+                    let mut expected = vec![0; blocks * 16];
+                    let mut actual = vec![0; blocks * 16];
+                    bc6(records.chunks_exact(32), expected.chunks_exact_mut(16), &t.bc6).unwrap();
+                    assert!(zig_bc6(&records, &mut actual, &t.bc6));
+                    assert_eq!(actual, expected, "BC6 mode {mode}, {blocks} blocks");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_bc6_matches_compressed_stream_output_and_rejects_invalid_mode() {
+        let t = Tables::parse(&tables()).unwrap();
+        let (_, widths, per) = LAYOUTS.iter().find(|(bc, _, _)| *bc == 6).copied().unwrap();
+        for blocks in [1, 17, 257] {
+            let mut records = random_records(widths, per, blocks, false);
+            for (i, record) in records.iter_mut().enumerate() { record[30] = (i % 14) as u8; }
+            let src = stream(&t, widths, per, &records);
+            let all = records.concat();
+            let mut expected = vec![0; blocks * 16];
+            bc6(all.chunks_exact(32), expected.chunks_exact_mut(16), &t.bc6).unwrap();
+            let mut actual = vec![0; blocks * 16];
+            decode(6, &src, &mut actual, &t).unwrap();
+            assert_eq!(actual, expected, "{blocks} blocks");
+            let mut invalid = all;
+            invalid[30] = 14;
+            assert!(!zig_bc6(&invalid, &mut actual, &t.bc6));
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn zig_scalar_lanes_match_rust_for_valid_and_corrupt_streams() {
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            for (bc, widths, per) in LAYOUTS {
+                for blocks in [1, 2, 17, 255, 256, 257, 1000] {
+                    let (src, records) = random_stream(&t, widths, per, blocks, bc == 7, &mut rng);
+                    let mut inputs = vec![src.clone(), src[..src.len() / 2].to_vec(), vec![0; src.len()]];
+                    for _ in 0..3 {
+                        let mut changed = src.clone();
+                        let at = rng.below(changed.len() as u64) as usize;
+                        changed[at] ^= 1 << rng.below(8);
+                        inputs.push(changed);
+                    }
+                    for input in inputs {
+                        let mut expected = vec![0; records.len()];
+                        let mut actual = vec![0; records.len()];
+                        let mut next = input.iter().copied();
+                        let rust_ok = lanes(&t, widths, per, blocks, |_| next.next(), &mut expected).is_ok();
+                        let zig_ok = zig_lanes(&t, widths, per, blocks, &input, &mut actual);
+                        assert_eq!(zig_ok, rust_ok, "BC{bc}, {blocks} blocks");
+                        if rust_ok { assert_eq!(actual, expected, "BC{bc}, {blocks} blocks"); }
+                    }
+                }
+            }
+        }
+    }
 
     /// The AVX2 lanes give what the scalar lanes give, result and every
     /// record byte, on every layout in our tables and the shipped ones:
