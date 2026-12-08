@@ -6,7 +6,7 @@ fn tiled_rows_match_element_offsets_for_many_layouts() {
     for swizzle in [Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_256B_D,
         Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
         for dimension in [Dimension::Tex1d, Dimension::Tex2d, Dimension::Tex3d] {
-            for width in [1, 3, 17, 65] {
+            for width in [1, 3, 17, 65, 255, 256, 257] {
                 for element_bytes in [1, 2, 4, 8, 16] {
                     for block in [1, 4] {
                     let desc = Desc { dimension, width, height: if dimension == Dimension::Tex1d { 1 } else { 13 }, depth: 3, mips: 3,
