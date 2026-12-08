@@ -40,6 +40,8 @@ jobs:
       - name: Texture tests, original and Zig
         shell: pwsh
         run: |
+          cargo test --locked -p larp-core
+          if ($LASTEXITCODE -ne 0) { throw 'Zig pad tests failed' }
           cargo test --locked -p larp-formats --test texture_copy_parity
           if ($LASTEXITCODE -ne 0) { throw 'Rust texture tests failed' }
           cargo test --locked -p larp-formats --features zig-texture
