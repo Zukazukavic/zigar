@@ -25,6 +25,7 @@ struct Bucket {
 
 /// One model's decode tables together: a lane loads one pointer a symbol.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(super) struct ModelTable {
     /// The bucket of each 256-slot window's first slot; bit 7 set when a
     /// later bucket starts inside the window.
@@ -515,4 +516,12 @@ unsafe fn lanes_slice_avx2<const N: usize, const PER: usize>(
         }
     }
     Ok(())
+}
+
+unsafe extern "C" {
+    fn larp_candidate_avx2(models: *const ModelTable, widths: *const u8, n: usize, per: usize, blocks: usize,
+        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize) -> u8;
+}
+pub(super) fn candidate(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], records: &mut [u8]) -> Result<(), Error> {
+    if unsafe { larp_candidate_avx2(t.models.as_ptr(), widths.as_ptr(), widths.len(), per, blocks, src.as_ptr(), src.len(), records.as_mut_ptr(), records.len()) } == 1 { Ok(()) } else { Err(Error("the stream ends early or is corrupt")) }
 }
