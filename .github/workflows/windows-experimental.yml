@@ -55,7 +55,9 @@ jobs:
         run: |
           cargo build --release --locked -p larp
           if ($LASTEXITCODE -ne 0) { throw 'Baseline application build failed' }
-          Copy-Item target\release\larp.exe (Join-Path $env:RUNNER_TEMP 'larp-baseline.exe')
+          $baselineDir = Join-Path $env:RUNNER_TEMP 'baseline'
+          New-Item -ItemType Directory -Force -Path $baselineDir | Out-Null
+          Copy-Item target\release\larp.exe (Join-Path $baselineDir 'larp.exe')
       - name: Build experimental executable
         shell: pwsh
         run: |
@@ -65,14 +67,14 @@ jobs:
       - name: Compare command-line behavior
         shell: pwsh
         run: |
-          $base = Join-Path $env:RUNNER_TEMP 'larp-baseline.exe'
+          $base = Join-Path $env:RUNNER_TEMP 'baseline\larp.exe'
           $zig = Join-Path $env:GITHUB_WORKSPACE 'target\release\larp.exe'
           $cases = @(@('--help'), @('--version'), @('run', '--help'), @('translate', '--help'), @('precompile', '--help'))
           foreach ($argsForCase in $cases) {
             $expected = & $base @argsForCase 2>&1 | Out-String
             $expectedStatus = $LASTEXITCODE
             $actual = & $zig @argsForCase 2>&1 | Out-String
-            if ($LASTEXITCODE -ne $expectedStatus -or $actual -cne $expected) { throw "CLI mismatch: $argsForCase" }
+            if ($LASTEXITCODE -ne $expectedStatus -or $actual -cne $expected) { Write-Host "Baseline: $expected"; Write-Host "Zig: $actual"; throw "CLI mismatch: $argsForCase" }
           }
 
       - name: Assemble package using the upstream release
