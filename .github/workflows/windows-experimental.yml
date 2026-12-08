@@ -86,6 +86,9 @@ jobs:
             if ($actualStatus -ne $expectedStatus -or $actual -cne $expected -or $actualErr -cne $expectedErr) {
               Write-Host "Baseline ($expectedStatus): $expected $expectedErr"
               Write-Host "Zig ($actualStatus): $actual $actualErr"
+              $detail = "case=$argsForCase; baseline status=$expectedStatus; Zig status=$actualStatus; baseline stdout=$expected; Zig stdout=$actual; baseline stderr=$expectedErr; Zig stderr=$actualErr"
+              $detail = $detail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error::$detail"
               throw "CLI mismatch: $argsForCase"
             }
           }
