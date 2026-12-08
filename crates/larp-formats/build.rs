@@ -3,6 +3,8 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=../../src/texture_copy.zig");
     println!("cargo:rerun-if-changed=../../src/texture_layout.zig");
+    println!("cargo:rerun-if-changed=../../src/bcpack.zig");
+    println!("cargo:rerun-if-changed=../../src/bcpack_lanes.zig");
     println!("cargo:rerun-if-env-changed=ZIG");
     if env::var_os("CARGO_FEATURE_ZIG_TEXTURE").is_none() { return; }
     let target = env::var("TARGET").expect("Cargo TARGET");

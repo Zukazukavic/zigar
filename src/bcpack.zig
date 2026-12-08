@@ -1,0 +1,199 @@
+//! BCPack BC1, BC3, BC4 and BC5 block reconstruction.
+//! Ported from larp-formats/src/bcpack.rs in DropItLikeItsHot v1.2.4.
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//!
+//! The entropy decoder still runs in Rust and produces fixed-size records.
+//! This module reconstructs references and residuals, maintains the 256-block
+//! history, and writes standard BC blocks. It uses the same static dictionaries
+//! and rank tables as the original implementation; no game data is embedded.
+const std = @import("std");
+
+const history_size = 256;
+const dictionary_size = 255;
+
+pub const Plain = extern struct {
+    ep: [8]u8,
+    ix: [32]u8,
+};
+const zero = Plain{ .ep = [_]u8{0} ** 8, .ix = [_]u8{0} ** 32 };
+
+const Config = struct {
+    stride: usize,
+    block_bytes: usize,
+    paired: bool,
+    ep_widths: [8]u8,
+    ix3_count: usize,
+    ix2_count: usize,
+};
+fn config(bc: u8) ?Config {
+    return switch (bc) {
+        1 => .{ .stride = 12, .block_bytes = 8, .paired = false, .ep_widths = .{ 5, 6, 5, 5, 6, 5, 0, 0 }, .ix3_count = 0, .ix2_count = 16 },
+        3 => .{ .stride = 24, .block_bytes = 16, .paired = true, .ep_widths = .{ 5, 6, 5, 5, 6, 5, 8, 8 }, .ix3_count = 16, .ix2_count = 16 },
+        4 => .{ .stride = 12, .block_bytes = 8, .paired = false, .ep_widths = .{ 8, 8, 0, 0, 0, 0, 0, 0 }, .ix3_count = 16, .ix2_count = 0 },
+        5 => .{ .stride = 24, .block_bytes = 16, .paired = true, .ep_widths = .{ 8, 8, 8, 8, 0, 0, 0, 0 }, .ix3_count = 32, .ix2_count = 0 },
+        else => null,
+    };
+}
+
+/// Spread a four-bit value to bit positions 0, 2, 4, 6.
+fn spread4(value: u8) u8 {
+    var result: u8 = 0;
+    for (0..4) |k| result |= ((value >> @intCast(k)) & 1) << @intCast(2 * k);
+    return result;
+}
+fn interleave(a: u8, b: u8) u8 {
+    return spread4(a) | (spread4(b) << 1);
+}
+fn references(record: []const u8, paired: bool) [2]u8 {
+    const delta_code = if (paired) interleave(record[0], record[1]) else record[0];
+    const index = if (paired) interleave(record[2], record[3]) else record[1];
+    const delta = (delta_code >> 1) ^ (0 -% (delta_code & 1));
+    return .{ index +% delta, index };
+}
+fn pick(i: usize, reference: u8, history: *const [history_size]Plain, dictionary: []const Plain) Plain {
+    if (reference == 0) return zero;
+    const r: usize = reference;
+    if (r <= i) return history[(i - r) % history_size];
+    return dictionary[r - i - 1];
+}
+fn zigzag(value: u8, bits: u4) u8 {
+    const bitmask: u8 = @intCast((@as(u16, 1) << bits) - 1);
+    return ((value >> 1) ^ (if (value & 1 != 0) bitmask else @as(u8, 0))) & bitmask;
+}
+/// Decode 2-bit indices, one symbol per 2x2 pixel quad.
+fn quads(rank: *const [256]u8, symbols: []const u8, ix: []u8) void {
+    for (symbols, 0..) |sym, q| {
+        const value = rank[sym];
+        const base = (q >> 1) * 8 + (q & 1) * 2;
+        for ([_]usize{ 0, 1, 4, 5 }, 0..) |position, k| {
+            ix[base + position] = (value >> @intCast(2 * k)) & 3;
+        }
+    }
+}
+/// Decode 3-bit indices, one symbol per pair of pixels.
+fn pairs(rank: *const [64]u8, symbols: []const u8, ix: []u8) void {
+    for (symbols, 0..) |sym, k| {
+        const value = rank[sym & 63];
+        ix[2 * k] = value & 7;
+        ix[2 * k + 1] = (value >> 4) & 7;
+    }
+}
+
+const Ranks = struct {
+    rank1: *const [256]u8,
+    rank3a: *const [64]u8,
+    rank3c: *const [256]u8,
+    rank4: *const [64]u8,
+    rank5: *const [64]u8,
+};
+fn residual(bc: u8, s: []const u8, ranks: Ranks) Plain {
+    var v = zero;
+    switch (bc) {
+        1 => {
+            const widths = [_]u4{ 5, 6, 5, 5, 6, 5 };
+            for (widths, 0..) |bits, k| v.ep[k] = zigzag(s[2 + k], bits);
+            quads(ranks.rank1, s[8..12], &v.ix);
+        },
+        3 => {
+            v.ep = .{ zigzag(s[14], 5), zigzag(s[16], 6), zigzag(s[18], 5), zigzag(s[15], 5), zigzag(s[17], 6), zigzag(s[19], 5), zigzag(s[4], 8), zigzag(s[5], 8) };
+            pairs(ranks.rank3a, s[6..14], v.ix[0..16]);
+            quads(ranks.rank3c, s[20..24], v.ix[16..32]);
+        },
+        4 => {
+            v.ep[0] = zigzag(s[2], 8);
+            v.ep[1] = zigzag(s[3], 8);
+            pairs(ranks.rank4, s[4..12], v.ix[0..16]);
+        },
+        5 => {
+            for (0..4) |k| v.ep[k] = zigzag(s[4 + k], 8);
+            pairs(ranks.rank5, s[8..24], &v.ix);
+        },
+        else => unreachable,
+    }
+    return v;
+}
+fn mask(bits: u8) u8 {
+    return @intCast((@as(u16, 1) << @intCast(bits)) - 1);
+}
+fn reconstruct(v: *Plain, endpoint_ref: Plain, index_ref: Plain, c: Config) void {
+    for (&v.ep, 0..) |*value, k| value.* = (value.* +% endpoint_ref.ep[k]) & mask(c.ep_widths[k]);
+    for (&v.ix, 0..) |*value, k| {
+        const bits: u8 = if (k < c.ix3_count) 3 else if (k < c.ix3_count + c.ix2_count) 2 else 0;
+        value.* = (value.* +% index_ref.ix[k]) & mask(bits);
+    }
+}
+
+const bc1_code = [4]u32{ 0, 2, 3, 1 };
+const bc4_code = [8]u64{ 0, 2, 3, 4, 5, 6, 7, 1 };
+fn writeLe(out: []u8, value: u64) void {
+    for (out, 0..) |*byte, i| byte.* = @truncate(value >> @intCast(8 * i));
+}
+fn color(ep: []const u8, ix: []const u8, out: []u8) void {
+    const c0 = (@as(u16, ep[0]) << 11) | (@as(u16, ep[1]) << 5) | ep[2];
+    const c1 = (@as(u16, ep[3]) << 11) | (@as(u16, ep[4]) << 5) | ep[5];
+    var bits: u32 = 0;
+    for (0..16) |p| bits |= bc1_code[ix[p] & 3] << @intCast(2 * p);
+    writeLe(out[0..2], c0);
+    writeLe(out[2..4], c1);
+    writeLe(out[4..8], bits);
+}
+fn alpha(e0: u8, e1: u8, ix: []const u8, out: []u8) void {
+    var value: u64 = @as(u64, e0 ^ 0x80) | (@as(u64, e1 ^ 0x80) << 8);
+    for (0..16) |p| value |= bc4_code[ix[p] & 7] << @intCast(16 + 3 * p);
+    writeLe(out[0..8], value);
+}
+fn pack(bc: u8, v: Plain, out: []u8) void {
+    switch (bc) {
+        1 => color(&v.ep, &v.ix, out),
+        3 => {
+            alpha(v.ep[6], v.ep[7], v.ix[0..16], out[0..8]);
+            color(&v.ep, v.ix[16..32], out[8..16]);
+        },
+        4 => alpha(v.ep[0], v.ep[1], &v.ix, out),
+        5 => {
+            alpha(v.ep[0], v.ep[1], v.ix[0..16], out[0..8]);
+            alpha(v.ep[2], v.ep[3], v.ix[16..32], out[8..16]);
+        },
+        else => unreachable,
+    }
+}
+
+const Error = error{InvalidInput};
+fn decode(bc: u8, records: []const u8, out: []u8, dictionary: []const Plain, ranks: Ranks) Error!void {
+    const c = config(bc) orelse return error.InvalidInput;
+    if (dictionary.len != dictionary_size or records.len % c.stride != 0 or out.len % c.block_bytes != 0 or records.len / c.stride != out.len / c.block_bytes) return error.InvalidInput;
+    var history = [_]Plain{zero} ** history_size;
+    const count = records.len / c.stride;
+    for (0..count) |i| {
+        const s = records[i * c.stride ..][0..c.stride];
+        const refs = references(s, c.paired);
+        const ep_ref = pick(i, refs[0], &history, dictionary);
+        const ix_ref = pick(i, refs[1], &history, dictionary);
+        var v = residual(bc, s, ranks);
+        reconstruct(&v, ep_ref, ix_ref, c);
+        history[i % history_size] = v;
+        pack(bc, v, out[i * c.block_bytes ..][0..c.block_bytes]);
+    }
+}
+
+/// C ABI: all pointers must reference their stated lengths, and output must
+/// not overlap the inputs. On invalid lengths no bytes are written.
+export fn larp_zig_bcpack_plain(bc: u8, records: [*]const u8, records_len: usize, out: [*]u8, out_len: usize, dictionary: [*]const Plain, dictionary_len: usize, rank1: *const [256]u8, rank3a: *const [64]u8, rank3c: *const [256]u8, rank4: *const [64]u8, rank5: *const [64]u8) callconv(.C) u8 {
+    const ranks = Ranks{ .rank1 = rank1, .rank3a = rank3a, .rank3c = rank3c, .rank4 = rank4, .rank5 = rank5 };
+    decode(bc, records[0..records_len], out[0..out_len], dictionary[0..dictionary_len], ranks) catch return 0;
+    return 1;
+}
+
+test "zero BC1 block and invalid size" {
+    const dict = [_]Plain{zero} ** dictionary_size;
+    const r256 = [_]u8{0} ** 256;
+    const r64 = [_]u8{0} ** 64;
+    const ranks = Ranks{ .rank1 = &r256, .rank3a = &r64, .rank3c = &r256, .rank4 = &r64, .rank5 = &r64 };
+    const record = [_]u8{0} ** 12;
+    var out = [_]u8{9} ** 8;
+    try decode(1, &record, &out, &dict, ranks);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 8), &out);
+    @memset(&out, 9);
+    try std.testing.expectError(error.InvalidInput, decode(1, record[0..11], &out, &dict, ranks));
+    try std.testing.expectEqualSlices(u8, &([_]u8{9} ** 8), &out);
+}

@@ -15,9 +15,13 @@
 const std = @import("std");
 comptime {
     _ = @import("texture_layout.zig");
+    _ = @import("bcpack.zig");
+    _ = @import("bcpack_lanes.zig");
 }
 test {
     _ = @import("texture_layout.zig");
+    _ = @import("bcpack.zig");
+    _ = @import("bcpack_lanes.zig");
 }
 
 pub const Direction = enum { detile, tile };
