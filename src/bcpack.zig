@@ -249,3 +249,93 @@ export fn larp_zig_bcpack_models(bytes: [*]const u8, len: usize, out: *const Mod
     };
     return 1;
 }
+
+const bc6 = @import("bcpack_bc6.zig");
+const bc7 = @import("bcpack_bc7.zig");
+const dictionary_count = 255;
+const sections_size = 256 + 64 + 256 + 64 + 64 + 512 * 2 + dictionary_count * (22 + 40 + 18 + 36 + 58 + 116);
+
+/// All table-file sections after the model frequencies. Each pointer refers
+/// to a caller-owned initialized array of its specified static size.
+pub const SectionOutput = extern struct {
+    rank1: *[256]u8,
+    rank3a: *[64]u8,
+    rank3c: *[256]u8,
+    rank4: *[64]u8,
+    rank5: *[64]u8,
+    ctrl7: *[512]u16,
+    bc1: *[dictionary_count]Plain,
+    bc3: *[dictionary_count]Plain,
+    bc4: *[dictionary_count]Plain,
+    bc5: *[dictionary_count]Plain,
+    bc6: *[dictionary_count]bc6.Entry,
+    bc7: *[dictionary_count]bc7.Entry,
+};
+const Cursor = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+    fn byte(self: *Cursor) u8 {
+        const v = self.bytes[self.pos];
+        self.pos += 1;
+        return v;
+    }
+    fn word(self: *Cursor) u16 {
+        const a: u16 = self.byte();
+        return a | (@as(u16, self.byte()) << 8);
+    }
+    fn copy(self: *Cursor, dst: []u8) void {
+        @memcpy(dst, self.bytes[self.pos..][0..dst.len]);
+        self.pos += dst.len;
+    }
+};
+fn readPlain(r: *Cursor, output: *[dictionary_count]Plain, ep_len: usize, ix_len: usize) void {
+    for (output) |*entry| {
+        entry.* = zero;
+        r.copy(entry.ep[0..ep_len]);
+        r.copy(entry.ix[0..ix_len]);
+    }
+}
+fn readSections(bytes: []const u8, old_bc7: bool, output: SectionOutput) error{InvalidSize}!void {
+    if (bytes.len != sections_size) return error.InvalidSize;
+    var r = Cursor{ .bytes = bytes };
+    r.copy(output.rank1);
+    r.copy(output.rank3a);
+    r.copy(output.rank3c);
+    r.copy(output.rank4);
+    r.copy(output.rank5);
+    for (output.ctrl7) |*control| control.* = r.word();
+    readPlain(&r, output.bc1, 6, 16);
+    readPlain(&r, output.bc3, 8, 32);
+    readPlain(&r, output.bc4, 2, 16);
+    readPlain(&r, output.bc5, 4, 32);
+    for (output.bc6) |*entry| {
+        _ = r.byte(); // Endpoint dictionary mode is not used by decoding.
+        for (&entry.ep.e) |*row| for (row) |*v| {
+            v.* = r.word();
+        };
+        entry.ix.mode = r.byte();
+        for (&entry.ix.ix) |*v| v.* = @bitCast(r.word());
+    }
+    for (output.bc7) |*entry| {
+        entry.ep.ctrl = r.word();
+        for (&entry.ep.rows) |*row| for (row) |*v| {
+            v.* = r.word();
+        };
+        entry.ix.bits = .{ r.byte(), r.byte() };
+        entry.ix.ix = [_][16]i16{[_]i16{0} ** 16} ** 2;
+        if (old_bc7) {
+            _ = r.word();
+            for (0..31) |k| entry.ix.ix[k / 16][k % 16] = @bitCast(r.word());
+        } else {
+            for (&entry.ix.ix) |*row| for (row) |*v| {
+                v.* = @bitCast(r.word());
+            };
+        }
+    }
+    std.debug.assert(r.pos == sections_size);
+}
+
+export fn larp_zig_bcpack_sections(bytes: [*]const u8, len: usize, old_bc7: bool, output: *const SectionOutput) callconv(.C) u8 {
+    readSections(bytes[0..len], old_bc7, output.*) catch return 0;
+    return 1;
+}
