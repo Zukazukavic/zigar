@@ -469,6 +469,7 @@ pub fn PriorityQueues(comptime high_capacity: usize, comptime warm_capacity: usi
         pub const Work = struct {
             token: usize,
             epoch: usize,
+            generation: u64 = 0,
             requested: bool,
             // Overflow token remains owned until its separate release callback.
             borrowed: bool = false,
@@ -706,7 +707,7 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
         pub const Process = *const fn (*anyopaque, Work) void;
         pub const CompileResult = DualOverflow(worker_count).CompileResult;
         pub const ManagedProcess = *const fn (*anyopaque, Work) CompileResult;
-        pub const ManagedFinalize = *const fn (*anyopaque, usize, bool) void;
+        pub const ManagedFinalize = *const fn (*anyopaque, usize, u64, bool) void;
         pub const Overflow = DualOverflow(worker_count);
         pub const OverflowSubmit = union(enum) { ring: u64, overflow: u64, warm_full, exhausted, busy, stopped, not_started, invalid };
         pub const Release = *const fn (*anyopaque, usize) void;
@@ -857,13 +858,13 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
             if (result == .accepted) self.notify(false);
             return result;
         }
-        fn processOverflow(ptr: *anyopaque, token: usize, epoch: usize, requested: bool) CompileResult {
+        fn processOverflow(ptr: *anyopaque, token: usize, epoch: usize, generation: u64, requested: bool) CompileResult {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.managed_process.?(self.context, .{ .token = token, .epoch = epoch, .requested = requested, .borrowed = true });
+            return self.managed_process.?(self.context, .{ .token = token, .epoch = epoch, .generation = generation, .requested = requested, .borrowed = true });
         }
-        fn finalizeOverflow(ptr: *anyopaque, token: usize, keep: bool) void {
+        fn finalizeOverflow(ptr: *anyopaque, token: usize, generation: u64, keep: bool) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            self.managed_finalize.?(self.context, token, keep);
+            self.managed_finalize.?(self.context, token, generation, keep);
         }
         fn collectOverflow(self: *Self) void {
             if (self.overflow_release) |release| self.overflow.collect(self.context, release);
@@ -998,9 +999,9 @@ test "failed warmup is retained as failure even when discard was allowed" {
 // with -lc so foreign-language callbacks run on pthread-compatible threads.
 const NativePool = WorkerPool(32, 4096, 131072);
 const NativeCallback = *const fn (?*anyopaque, usize, usize, u8) callconv(.C) void;
-const NativeCallbackV2 = *const fn (?*anyopaque, usize, usize, u8, u8) callconv(.C) u8;
+const NativeCallbackV2 = *const fn (?*anyopaque, usize, usize, u64, u8, u8) callconv(.C) u8;
 const NativeRelease = *const fn (?*anyopaque, usize) callconv(.C) void;
-const NativeFinalize = *const fn (?*anyopaque, usize, u8) callconv(.C) void;
+const NativeFinalize = *const fn (?*anyopaque, usize, u64, u8) callconv(.C) void;
 const NativeContext = struct {
     pool: NativePool,
     user: ?*anyopaque,
@@ -1015,20 +1016,20 @@ const NativeContext = struct {
     }
     fn processManaged(ptr: *anyopaque, work: NativePool.Work) NativePool.CompileResult {
         const self: *NativeContext = @ptrCast(@alignCast(ptr));
-        return switch (self.callback_v2.?(self.user, work.token, work.epoch, @intFromBool(work.requested), 1)) {
+        return switch (self.callback_v2.?(self.user, work.token, work.epoch, work.generation, @intFromBool(work.requested), 1)) {
             1 => .retained,
             2 => .discardable,
             else => .failed,
         };
     }
-    fn finalizeManaged(ptr: *anyopaque, token: usize, keep: bool) void {
+    fn finalizeManaged(ptr: *anyopaque, token: usize, generation: u64, keep: bool) void {
         const self: *NativeContext = @ptrCast(@alignCast(ptr));
-        self.finalize.?(self.user, token, @intFromBool(keep));
+        self.finalize.?(self.user, token, generation, @intFromBool(keep));
     }
     fn process(ptr: *anyopaque, work: NativePool.Work) void {
         const self: *NativeContext = @ptrCast(@alignCast(ptr));
         if (self.callback_v2) |callback| {
-            _ = callback(self.user, work.token, work.epoch, @intFromBool(work.requested), @intFromBool(work.borrowed));
+            _ = callback(self.user, work.token, work.epoch, 0, @intFromBool(work.requested), @intFromBool(work.borrowed));
         } else {
             // The legacy API cannot submit overflow nodes.
             std.debug.assert(!work.borrowed);
@@ -1050,13 +1051,14 @@ export fn larp_pso_pool_create(user: ?*anyopaque, callback: NativeCallback, work
     return ctx;
 }
 
-/// Version 2 distinguishes legacy callback-owned tokens from managed borrowed
+/// Experimental generation-aware ABI distinguishes legacy callback-owned tokens from managed borrowed
 /// tokens. The managed callback stages a result and returns 0 for failure, 1
 /// for retained success or 2 for discardable warm success. The finalize
-/// callback publishes (keep=1) or drops (keep=0) that staged result. Ready and
+/// callback publishes (keep=1) or drops (keep=0) that staged result. Both
+/// callbacks receive the pool-unique generation (zero for legacy entries). Ready and
 /// Failed are published only after finalize returns. A managed token is
 /// released after all links are safe; callbacks must not unwind.
-export fn larp_pso_pool_create_v2(user: ?*anyopaque, callback: NativeCallbackV2, finalize: NativeFinalize, release: NativeRelease, workers: usize) callconv(.C) ?*NativeContext {
+export fn larp_pso_pool_create_v3(user: ?*anyopaque, callback: NativeCallbackV2, finalize: NativeFinalize, release: NativeRelease, workers: usize) callconv(.C) ?*NativeContext {
     if (workers == 0 or workers > 32) return null;
     const ctx = std.heap.page_allocator.create(NativeContext) catch return null;
     ctx.* = .{ .pool = undefined, .user = user, .callback_v2 = callback, .release = release, .finalize = finalize };
@@ -1839,8 +1841,8 @@ pub fn DualOverflow(comptime consumers: usize) type {
         pub const QueueAdmit = union(enum) { ring: u64, overflow: u64, warm_full, busy, exhausted, invalid };
         pub const Bump = enum { accepted, already_bumped, unavailable };
         pub const CompileResult = enum { failed, retained, discardable };
-        pub const Process = *const fn (*anyopaque, usize, usize, bool) CompileResult;
-        pub const Finalize = *const fn (*anyopaque, usize, bool) void;
+        pub const Process = *const fn (*anyopaque, usize, usize, u64, bool) CompileResult;
+        pub const Finalize = *const fn (*anyopaque, usize, u64, bool) void;
         pub const Release = *const fn (*anyopaque, usize) void;
         normal: Stack = .{},
         bumps: Stack = .{},
@@ -1960,10 +1962,10 @@ pub fn DualOverflow(comptime consumers: usize) type {
                         };
                         if (node.task.claim(gen, requested)) break;
                     }
-                    const result = process(context, node.token, node.work_epoch, requested);
+                    const result = process(context, node.token, node.work_epoch, @intCast(gen), requested);
                     const disposition = node.task.beginCommit(gen, result == .discardable, result != .failed);
                     if (disposition == .stale) unreachable;
-                    finalize(context, node.token, disposition == .retain);
+                    finalize(context, node.token, @intCast(gen), disposition == .retain);
                     if (disposition == .retain and !node.task.endCommit(gen, result != .failed)) unreachable;
                     break;
                 }
@@ -2009,13 +2011,13 @@ test "dual overflow prioritizes bumps and waits for both hazard scans" {
         processed: [4]usize = .{0, 0, 0, 0},
         n: usize = 0,
         releases: [4]usize = .{0, 0, 0, 0},
-        fn process(ptr: *anyopaque, token: usize, _: usize, _: bool) Q.CompileResult {
+        fn process(ptr: *anyopaque, token: usize, _: usize, _: u64, _: bool) Q.CompileResult {
             const t: *@This() = @ptrCast(@alignCast(ptr));
             t.processed[t.n] = token;
             t.n += 1;
             return .retained;
         }
-        fn finalize(_: *anyopaque, _: usize, _: bool) void {}
+        fn finalize(_: *anyopaque, _: usize, _: u64, _: bool) void {}
         fn release(ptr: *anyopaque, token: usize) void {
             const t: *@This() = @ptrCast(@alignCast(ptr));
             t.releases[token] += 1;
@@ -2082,7 +2084,7 @@ test "worker pool handles requested overflow and drains retirement on stop" {
             process(ctx, work);
             return .retained;
         }
-        fn finalize(_: *anyopaque, _: usize, _: bool) void {}
+        fn finalize(_: *anyopaque, _: usize, _: u64, _: bool) void {}
         fn release(ctx: *anyopaque, token: usize) void {
             const c: *@This() = @ptrCast(@alignCast(ctx));
             std.debug.assert(token == 4);
@@ -2120,7 +2122,7 @@ test "C ABI overflow separates borrowed process from ownership release" {
         discard_warm: bool = false,
         kept: std.atomic.Value(usize) = .init(0),
         discarded: std.atomic.Value(usize) = .init(0),
-        fn process(user: ?*anyopaque, token: usize, _: usize, requested: u8, borrowed: u8) callconv(.C) u8 {
+        fn process(user: ?*anyopaque, token: usize, _: usize, _: u64, requested: u8, borrowed: u8) callconv(.C) u8 {
             const c: *@This() = @ptrCast(@alignCast(user.?));
             if (token == 1) {
                 c.entered.store(true, .release);
@@ -2130,7 +2132,7 @@ test "C ABI overflow separates borrowed process from ownership release" {
             _ = c.processed.fetchAdd(1, .seq_cst);
             return if (c.discard_warm and requested == 0) 2 else 1;
         }
-        fn finalize(user: ?*anyopaque, _: usize, keep: u8) callconv(.C) void {
+        fn finalize(user: ?*anyopaque, _: usize, _: u64, keep: u8) callconv(.C) void {
             const c: *@This() = @ptrCast(@alignCast(user.?));
             if (keep == 0) { _ = c.discarded.fetchAdd(1, .seq_cst); }
             else { _ = c.kept.fetchAdd(1, .seq_cst); }
@@ -2141,7 +2143,7 @@ test "C ABI overflow separates borrowed process from ownership release" {
         }
     };
     var context: C = .{};
-    const pool = larp_pso_pool_create_v2(&context, C.process, C.finalize, C.release, 1).?;
+    const pool = larp_pso_pool_create_v3(&context, C.process, C.finalize, C.release, 1).?;
     var node: NativePool.Overflow.Node = undefined;
     larp_pso_node_init(&node);
     var gen: u64 = 0;
@@ -2158,7 +2160,7 @@ test "C ABI overflow separates borrowed process from ownership release" {
 
     // In-flight warmup promotion uses the same embedded node and token.
     var warm_context: C = .{ .discard_warm = true };
-    const warm_pool = larp_pso_pool_create_v2(&warm_context, C.process, C.finalize, C.release, 1).?;
+    const warm_pool = larp_pso_pool_create_v3(&warm_context, C.process, C.finalize, C.release, 1).?;
     larp_pso_node_init(&node);
     var warm_gen: u64 = 0;
     try std.testing.expectEqual(@as(u8, 1), larp_pso_pool_submit_warm_node(warm_pool, &node, 1, 0, &warm_gen));
@@ -2174,7 +2176,7 @@ test "C ABI overflow separates borrowed process from ownership release" {
 
     // No request wins the CAS, so the staged warm result is discarded.
     var unused_context: C = .{ .discard_warm = true };
-    const unused_pool = larp_pso_pool_create_v2(&unused_context, C.process, C.finalize, C.release, 1).?;
+    const unused_pool = larp_pso_pool_create_v3(&unused_context, C.process, C.finalize, C.release, 1).?;
     larp_pso_node_init(&node);
     var unused_gen: u64 = 0;
     try std.testing.expectEqual(@as(u8, 1), larp_pso_pool_submit_warm_node(unused_pool, &node, 1, 0, &unused_gen));
@@ -2207,7 +2209,7 @@ test "intrusive bump of ring entry precedes FIFO and reclaims once" {
             process(ptr, work);
             return .retained;
         }
-        fn finalize(_: *anyopaque, _: usize, _: bool) void {}
+        fn finalize(_: *anyopaque, _: usize, _: u64, _: bool) void {}
         fn release(ptr: *anyopaque, token: usize) void {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.released[token] += 1;
@@ -2263,13 +2265,13 @@ test "repeated bump coalesces and preserves insertion order" {
         order: [3]usize = .{ 0, 0, 0 },
         count: usize = 0,
         released: [4]usize = .{ 0, 0, 0, 0 },
-        fn process(ptr: *anyopaque, token: usize, _: usize, _: bool) Q.CompileResult {
+        fn process(ptr: *anyopaque, token: usize, _: usize, _: u64, _: bool) Q.CompileResult {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.order[c.count] = token;
             c.count += 1;
             return .retained;
         }
-        fn finalize(_: *anyopaque, _: usize, _: bool) void {}
+        fn finalize(_: *anyopaque, _: usize, _: u64, _: bool) void {}
         fn release(ptr: *anyopaque, token: usize) void {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.released[token] += 1;
@@ -2289,4 +2291,99 @@ test "repeated bump coalesces and preserves insertion order" {
     q.collect(&c, C.release);
     try std.testing.expectEqualSlices(usize, &.{ 3, 2, 1 }, &c.order);
     try std.testing.expectEqualSlices(usize, &.{ 0, 1, 1, 1 }, &c.released);
+}
+
+test "shared task can start a new generation while discarded finalizer is still running" {
+    // This exercises only TaskState, not the current managed node ABI. Each
+    // generation's staged result must be separately owned: the old finalizer
+    // may still be running after the task becomes available for a retry.
+    const Fixture = struct {
+        task: TaskState = .{},
+        discarded: std.atomic.Value(bool) = .init(false),
+        finish_old: std.atomic.Value(bool) = .init(false),
+        old_freed: std.atomic.Value(bool) = .init(false),
+        published: std.atomic.Value(bool) = .init(false),
+        old_epoch: usize = 0,
+        fn warm(self: *@This()) void {
+            const claimed = self.task.claim(self.old_epoch, false);
+            std.debug.assert(claimed);
+            const decision = self.task.beginCommit(self.old_epoch, true, true);
+            std.debug.assert(decision == .discard);
+            self.discarded.store(true, .release);
+            while (!self.finish_old.load(.acquire)) std.atomic.spinLoopHint();
+            // Represents dropping the old generation's staged result. It
+            // must not mutate the task state or the new generation's result.
+            self.old_freed.store(true, .release);
+        }
+    };
+    var f: Fixture = .{};
+    f.old_epoch = f.task.warm().?;
+    const worker = try std.Thread.spawn(.{}, Fixture.warm, .{&f});
+    defer worker.join();
+    defer f.finish_old.store(true, .release);
+    while (!f.discarded.load(.acquire)) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(TaskState.WaitResult.discarded_or_stale, f.task.waitTerminal(f.old_epoch, std.time.ns_per_ms));
+    const next = f.task.request();
+    try std.testing.expectEqual(TaskState.RequestKind.enqueue, next.kind);
+    try std.testing.expect(next.epoch > f.old_epoch);
+    try std.testing.expect(f.task.claim(next.epoch, true));
+    try std.testing.expectEqual(TaskState.Completion.retain, f.task.beginCommit(next.epoch, false, true));
+    try std.testing.expectEqual(TaskState.WaitResult.timed_out, f.task.waitTerminal(next.epoch, std.time.ns_per_ms));
+    f.published.store(true, .release);
+    try std.testing.expect(f.task.endCommit(next.epoch, true));
+    try std.testing.expectEqual(TaskState.WaitResult.ready, f.task.waitTerminal(next.epoch, std.time.ns_per_ms));
+    try std.testing.expect(f.published.load(.acquire));
+    try std.testing.expect(!f.old_freed.load(.acquire));
+}
+
+test "generation-aware callbacks distinguish concurrent work for one token" {
+    const Context = struct {
+        old_gen: std.atomic.Value(u64) = .init(0),
+        new_gen: std.atomic.Value(u64) = .init(0),
+        old_finalizing: std.atomic.Value(bool) = .init(false),
+        unblock_old: std.atomic.Value(bool) = .init(false),
+        finalized_new: std.atomic.Value(u64) = .init(0),
+        released: std.atomic.Value(u32) = .init(0),
+        fn compile(user: ?*anyopaque, token: usize, _: usize, generation: u64, requested: u8, borrowed: u8) callconv(.C) u8 {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            std.debug.assert(token == 17 and borrowed == 1 and generation != 0);
+            if (requested == 0) {
+                c.old_gen.store(generation, .release);
+                return 2;
+            }
+            c.new_gen.store(generation, .release);
+            return 1;
+        }
+        fn finalize(user: ?*anyopaque, token: usize, generation: u64, keep: u8) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            std.debug.assert(token == 17);
+            if (keep == 0) {
+                std.debug.assert(c.old_gen.load(.acquire) == generation);
+                c.old_finalizing.store(true, .release);
+                while (!c.unblock_old.load(.acquire)) std.atomic.spinLoopHint();
+            } else c.finalized_new.store(generation, .release);
+        }
+        fn release(user: ?*anyopaque, _: usize) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            _ = c.released.fetchAdd(1, .seq_cst);
+        }
+    };
+    var c: Context = .{};
+    const pool = larp_pso_pool_create_v3(&c, Context.compile, Context.finalize, Context.release, 2).?;
+    defer larp_pso_pool_destroy(pool);
+    defer c.unblock_old.store(true, .release);
+    var old_node: NativePool.Overflow.Node = .{};
+    var new_node: NativePool.Overflow.Node = .{};
+    var old_gen: u64 = 0;
+    var new_gen: u64 = 0;
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_pool_submit_warm_node(pool, &old_node, 17, 10, &old_gen));
+    while (!c.old_finalizing.load(.acquire)) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(@as(u8, 3), larp_pso_node_wait(&old_node, old_gen, std.time.ns_per_s));
+    const status = larp_pso_pool_submit_node(pool, &new_node, 17, 11, &new_gen);
+    try std.testing.expect(status == 1 or status == 2);
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_node_wait(&new_node, new_gen, std.time.ns_per_s * 5));
+    try std.testing.expect(old_gen != new_gen);
+    try std.testing.expectEqual(old_gen, c.old_gen.load(.acquire));
+    try std.testing.expectEqual(new_gen, c.new_gen.load(.acquire));
+    try std.testing.expectEqual(new_gen, c.finalized_new.load(.acquire));
 }

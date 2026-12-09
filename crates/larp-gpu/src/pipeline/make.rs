@@ -1649,7 +1649,7 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
         unsafe extern "C" {
-            fn larp_pso_pool_create_v2(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8, u8) -> u8, finalize: unsafe extern "C" fn(*mut c_void, usize, u8), release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
+            fn larp_pso_pool_create_v3(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u64, u8, u8) -> u8, finalize: unsafe extern "C" fn(*mut c_void, usize, u64, u8), release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
             fn larp_pso_node_size() -> usize;
             fn larp_pso_node_align() -> usize;
             fn larp_pso_node_init(node: *mut c_void);
@@ -1730,7 +1730,7 @@ mod tests {
                 unsafe { larp_pso_pool_destroy(self.raw) };
             }
         }
-        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, requested: u8, borrowed: u8) -> u8 {
+        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u64, requested: u8, borrowed: u8) -> u8 {
             let hooks = unsafe { &*context.cast::<Hooks>() };
             if borrowed != 0 && requested == 0 { hooks.warm_started.store(true, Ordering::Relaxed); }
             hooks.started.store(true, Ordering::Release);
@@ -1755,7 +1755,7 @@ mod tests {
             success
         }
         // Test-only staged result; production has not adopted this protocol.
-        unsafe extern "C" fn finalize(context: *mut c_void, token: usize, keep: u8) {
+        unsafe extern "C" fn finalize(context: *mut c_void, token: usize, _: u64, keep: u8) {
             let hooks = unsafe { &*context.cast::<Hooks>() };
             if hooks.staged_owner.load(Ordering::Acquire) != token { return; }
             let pipeline = hooks.staged.lock().unwrap().take();
@@ -1798,7 +1798,7 @@ mod tests {
         // The allocation is now stable inside Arc and is unpublished.
         unsafe { larp_pso_node_init(node); larp_pso_node_init(ring_node); }
         let hooks = Hooks::new();
-        let pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
+        let pool = unsafe { larp_pso_pool_create_v3(std::ptr::from_ref(&hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
         assert!(!pool.is_null());
         let guard = Pool { raw: pool, hooks: &hooks };
         let submit = |epoch: usize| {
@@ -1858,7 +1858,7 @@ mod tests {
         let warm_node = warm.zig_test_node.0.get().cast::<c_void>();
         unsafe { larp_pso_node_init(warm_node) };
         let warm_hooks = Hooks::new();
-        let warm_pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&warm_hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
+        let warm_pool = unsafe { larp_pso_pool_create_v3(std::ptr::from_ref(&warm_hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
         assert!(!warm_pool.is_null());
         let warm_guard = Pool { raw: warm_pool, hooks: &warm_hooks };
         let warm_raw = Arc::into_raw(Arc::clone(&warm)) as usize;
@@ -1892,7 +1892,7 @@ mod tests {
         discard_hooks.staged_owner.store(Arc::as_ptr(&discarded) as usize, Ordering::Release);
         discard_hooks.allow.store(true, Ordering::Release);
         discard_hooks.hold_discard.store(true, Ordering::Release);
-        let discard_pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&discard_hooks).cast_mut().cast(), process, finalize, reclaim, 2) };
+        let discard_pool = unsafe { larp_pso_pool_create_v3(std::ptr::from_ref(&discard_hooks).cast_mut().cast(), process, finalize, reclaim, 2) };
         assert!(!discard_pool.is_null());
         let discard_guard = Pool { raw: discard_pool, hooks: &discard_hooks };
         let discarded_raw = Arc::into_raw(Arc::clone(&discarded)) as usize;
