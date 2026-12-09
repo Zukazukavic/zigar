@@ -41,8 +41,10 @@ jobs:
             $ErrorActionPreference = 'Stop'
             Write-Host $allOutput
             if ($allStatus -ne 0) {
-              $filtered = (($allOutput -split "`n") | Where-Object { $_ -match 'FAILED|failures:|test result:|error:|panicked' } | Select-Object -First 40) -join "`n"
-              $detail = $filtered.Substring(0, [Math]::Min(3000, $filtered.Length)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              $summary = ($allOutput -split "`n") | Where-Object { $_ -match 'FAILED|^failures:|test result:|^error:|^thread ''cpusample::' }
+              $failureAt = $allOutput.LastIndexOf('---- cpusample::tests::busy_threads_are_found_while_others_allocate stdout ----')
+              $failure = if ($failureAt -ge 0) { $allOutput.Substring($failureAt, [Math]::Min(2200, $allOutput.Length - $failureAt)) } else { 'failure detail not found' }
+              $detail = (($summary -join "`n") + "`n" + $failure).Substring(0, [Math]::Min(3600, (($summary -join "`n") + "`n" + $failure).Length)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
               Write-Output "::error::Attempt $attempt - $detail"
               throw 'larp-gpu tests failed'
             }
