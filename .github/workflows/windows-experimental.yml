@@ -66,9 +66,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Write-Host $output
           if ($status -ne 0) {
-            $detail = $output.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            $detail = $output.Substring([Math]::Max(0, $output.Length - 2600)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
             Write-Output "::error::$detail"
             throw 'Zig PSO Pending ownership test failed'
+          }
+          if ($output -notmatch 'running 1 test' -or $output -notmatch 'test result: ok\. 1 passed') {
+            throw 'Zig PSO Pending ownership test was not executed'
           }
       - name: Build Rust CLI baseline
         shell: pwsh

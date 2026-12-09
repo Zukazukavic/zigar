@@ -1693,7 +1693,15 @@ mod tests {
         fn fake(releases: &Arc<AtomicUsize>) -> *mut c_void {
             Box::into_raw(Box::new(FakeCom { vtable: &VTABLE, refs: AtomicU32::new(1), releases: Arc::clone(releases) })).cast()
         }
-        struct Hooks { allow: AtomicBool, started: AtomicBool, completed: AtomicUsize, borrowed: AtomicUsize, reclaimed: AtomicUsize }
+        struct Hooks {
+            allow: AtomicBool,
+            started: AtomicBool,
+            completed: AtomicUsize,
+            borrowed: AtomicUsize,
+            reclaimed: AtomicUsize,
+            first_borrowed: AtomicUsize,
+            second_borrowed: AtomicUsize,
+        }
         struct Pool<'a> { raw: *mut c_void, hooks: &'a Hooks }
         impl Drop for Pool<'_> {
             fn drop(&mut self) {
@@ -1710,7 +1718,11 @@ mod tests {
                 // ring/overflow links and their hazard scans have completed.
                 let pending = unsafe { &*(token as *const Pending) };
                 assert!(pending.made.get().is_some());
-                hooks.borrowed.fetch_add(1, Ordering::SeqCst);
+                match hooks.borrowed.fetch_add(1, Ordering::SeqCst) {
+                    0 => hooks.first_borrowed.store(token, Ordering::SeqCst),
+                    1 => hooks.second_borrowed.store(token, Ordering::SeqCst),
+                    _ => {},
+                }
             } else {
                 drop(unsafe { Arc::from_raw(token as *const Pending) });
             }
@@ -1735,12 +1747,21 @@ mod tests {
         };
         assert!(pending.made.set(Some(pipeline)).is_ok());
         let weak = Arc::downgrade(&pending);
+        let ring_pending = Arc::new(Pending::new(Vec::new(), None));
+        assert!(ring_pending.made.set(None).is_ok());
+        let ring_weak = Arc::downgrade(&ring_pending);
         let node = pending.zig_test_node.0.get().cast::<c_void>();
+        let ring_node = ring_pending.zig_test_node.0.get().cast::<c_void>();
         assert!(unsafe { larp_pso_node_size() } <= std::mem::size_of::<ZigPsoTestNode>());
         assert!(unsafe { larp_pso_node_align() } <= std::mem::align_of::<ZigPsoTestNode>());
         // The allocation is now stable inside Arc and is unpublished.
-        unsafe { larp_pso_node_init(node) };
-        let hooks = Hooks { allow: AtomicBool::new(false), started: AtomicBool::new(false), completed: AtomicUsize::new(0), borrowed: AtomicUsize::new(0), reclaimed: AtomicUsize::new(0) };
+        unsafe { larp_pso_node_init(node); larp_pso_node_init(ring_node); }
+        let hooks = Hooks {
+            allow: AtomicBool::new(false), started: AtomicBool::new(false),
+            completed: AtomicUsize::new(0), borrowed: AtomicUsize::new(0),
+            reclaimed: AtomicUsize::new(0), first_borrowed: AtomicUsize::new(0),
+            second_borrowed: AtomicUsize::new(0),
+        };
         let pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&hooks).cast_mut().cast(), process, reclaim, 1) };
         assert!(!pool.is_null());
         let guard = Pool { raw: pool, hooks: &hooks };
@@ -1756,7 +1777,15 @@ mod tests {
             assert!(Instant::now() < limit, "prototype worker did not start");
             std::thread::yield_now();
         }
-        for epoch in 1..=4096 { assert_eq!(submit(epoch), 1); }
+        // Put an independently owned, real Pending into the FIFO ring, then
+        // bump its embedded node while the only worker is still blocked.
+        let ring_raw = Arc::into_raw(Arc::clone(&ring_pending)) as usize;
+        let mut ring_generation = 0;
+        let ring_status = unsafe { larp_pso_pool_submit_node(pool, ring_node, ring_raw, 1, &mut ring_generation) };
+        if ring_status != 1 && ring_status != 2 { drop(unsafe { Arc::from_raw(ring_raw as *const Pending) }); }
+        assert_eq!(ring_status, 1);
+        assert_eq!(unsafe { larp_pso_pool_bump_node(pool, ring_node, ring_generation) }, 1);
+        for epoch in 2..=4096 { assert_eq!(submit(epoch), 1); }
         let raw = Arc::into_raw(Arc::clone(&pending)) as usize;
         let mut generation = 0;
         let status = unsafe { larp_pso_pool_submit_node(pool, node, raw, 4097, &mut generation) };
@@ -1766,13 +1795,20 @@ mod tests {
         assert_eq!(unsafe { larp_pso_pool_bump_node(pool, node, generation) }, 2);
         drop(submit);
         drop(pending);
+        drop(ring_pending);
         assert!(weak.upgrade().is_some());
+        assert!(ring_weak.upgrade().is_some());
         assert_eq!(releases.load(Ordering::SeqCst), 0);
         drop(guard);
         assert_eq!(hooks.completed.load(Ordering::SeqCst), 4098);
-        assert_eq!(hooks.borrowed.load(Ordering::SeqCst), 1);
-        assert_eq!(hooks.reclaimed.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks.borrowed.load(Ordering::SeqCst), 2);
+        assert_eq!(hooks.reclaimed.load(Ordering::SeqCst), 2);
+        // The overflow bump was published last; the one-worker pool must
+        // observe it before the earlier ring bump, both ahead of FIFO work.
+        assert_eq!(hooks.first_borrowed.load(Ordering::SeqCst), raw);
+        assert_eq!(hooks.second_borrowed.load(Ordering::SeqCst), ring_raw);
         assert!(weak.upgrade().is_none());
+        assert!(ring_weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 2);
     }
 
