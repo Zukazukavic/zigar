@@ -30,6 +30,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Zig tests failed' }
           rustc --version
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain unavailable' }
+      - name: PSO queue contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $allOutput = (& cargo test --locked -p larp-gpu 2>&1 | Out-String)
+          $allStatus = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          Write-Host $allOutput
+          if ($allStatus -ne 0) {
+            $filtered = (($allOutput -split "`n") | Where-Object { $_ -match 'FAILED|failures:|test result:|error:|panicked|^test ' } | Select-Object -First 40) -join "`n"
+            $detail = $filtered.Substring(0, [Math]::Min(3000, $filtered.Length)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error::$detail"
+            throw 'larp-gpu tests failed'
+          }
+          $ErrorActionPreference = 'Continue'
+          $output = (& cargo test --locked -p larp-gpu --features zig-pso-prototype pipeline::make::tests::zig_pso_ffi_real_pending 2>&1 | Out-String)
+          $status = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          Write-Host $output
+          if ($status -ne 0) {
+            $detail = $output.Substring([Math]::Max(0, $output.Length - 2600)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error::$detail"
+            throw 'Zig PSO Pending ownership test failed'
+          }
+          if ($output -notmatch 'running 1 test' -or $output -notmatch 'test result: ok\. 1 passed') {
+            throw 'Zig PSO Pending ownership test was not executed'
+          }
       - name: Texture tests, original and Zig
         shell: pwsh
         run: |
@@ -55,32 +82,6 @@ jobs:
         run: |
           cargo test --release --locked -p larp-formats --features zig-texture bcpack_avx2_speedup -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'BCPack benchmark failed' }
-      - name: PSO queue contract tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $allOutput = (& cargo test --locked -p larp-gpu 2>&1 | Out-String)
-          $allStatus = $LASTEXITCODE
-          $ErrorActionPreference = 'Stop'
-          Write-Host $allOutput
-          if ($allStatus -ne 0) {
-            $detail = $allOutput.Substring([Math]::Max(0, $allOutput.Length - 10000)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-            Write-Output "::error::$detail"
-            throw 'larp-gpu tests failed'
-          }
-          $ErrorActionPreference = 'Continue'
-          $output = (& cargo test --locked -p larp-gpu --features zig-pso-prototype pipeline::make::tests::zig_pso_ffi_real_pending 2>&1 | Out-String)
-          $status = $LASTEXITCODE
-          $ErrorActionPreference = 'Stop'
-          Write-Host $output
-          if ($status -ne 0) {
-            $detail = $output.Substring([Math]::Max(0, $output.Length - 2600)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-            Write-Output "::error::$detail"
-            throw 'Zig PSO Pending ownership test failed'
-          }
-          if ($output -notmatch 'running 1 test' -or $output -notmatch 'test result: ok\. 1 passed') {
-            throw 'Zig PSO Pending ownership test was not executed'
-          }
       - name: Build Rust CLI baseline
         shell: pwsh
         run: |
