@@ -49,6 +49,57 @@ pub fn pressure(l: Limits, used: u64, previous: bool) bool {
     return if (previous) used > l.pressure_exit else used > l.pressure_enter;
 }
 
+/// Streaming-quality state is owned per adapter. Bias is expressed in mip
+/// levels; scale applies to squared distance thresholds, not to the D3D12
+/// sampler descriptor. The caller must serialize updates of this state.
+pub const StreamingState = extern struct {
+    bias: f32 = 0,
+    pressured: u8 = 0,
+};
+
+// Smooth, monotonic cubic Hermite approximation of exp2(2*bias) on the
+// bounded [0, 1.5] range. Endpoints and slopes match exp2 at integer points;
+// avoids a platform libm dependency in the static FFI library.
+fn distanceScale(bias: f32) f32 {
+    const x = std.math.clamp(bias, 0, 1.5) * 2;
+    const whole: u32 = @intFromFloat(x);
+    const fraction = x - @as(f32, @floatFromInt(whole));
+    const ln2: f32 = 0.69314718056;
+    const ratio = 1 + fraction * (ln2 + fraction * ((3 - 4 * ln2) + fraction * (3 * ln2 - 2)));
+    return @as(f32, @floatFromInt(@as(u32, 1) << @intCast(whole))) * ratio;
+}
+
+pub fn updateStreaming(b: Budget, state: *StreamingState, elapsed_ns: u64) f32 {
+    const l = limits(b);
+    if (!std.math.isFinite(state.bias) or state.bias < 0 or state.bias > 1.5) state.* = .{};
+    if (l.valid == 0) return distanceScale(state.bias);
+    // The high-capacity profile never applies automatic quality loss.
+    if (l.high_capacity != 0) {
+        state.* = .{};
+        return 1;
+    }
+    const active = pressure(l, b.used, state.pressured != 0);
+    state.pressured = @intFromBool(active);
+    var desired: f32 = 0;
+    if (active) {
+        const ceiling = b.budget -| margin;
+        const span = ceiling -| l.pressure_enter;
+        const over = @min(b.used -| l.pressure_enter, span);
+        const fraction: f32 = if (span == 0) 1 else @as(f32, @floatFromInt(over)) / @as(f32, @floatFromInt(span));
+        desired = 0.5 + fraction;
+    }
+    // Slew in elapsed time, capped per sample after a stall. No CPU-frame
+    // rate assumption; long pauses cannot jump the quality instantly.
+    const elapsed = @min(elapsed_ns, 250 * std.time.ns_per_ms);
+    const step = @as(f32, @floatFromInt(elapsed)) * (0.25 / @as(f32, std.time.ns_per_s));
+    if (state.bias < desired) {
+        state.bias = @min(desired, state.bias + step);
+    } else {
+        state.bias = @max(desired, state.bias - step);
+    }
+    return distanceScale(state.bias);
+}
+
 /// Free heap reserve retained from the existing cache allocator.
 pub fn existingReserve(budget: u64) u64 {
     return std.math.clamp(budget / 16, 256 * mib, gib);
@@ -108,6 +159,9 @@ pub fn oldest(view: CandidateView, completed: Completed) ?usize {
     return best;
 }
 
+export fn larp_vram_streaming_update(b: *const Budget, state: *StreamingState, elapsed_ns: u64) callconv(.C) f32 {
+    return updateStreaming(b.*, state, elapsed_ns);
+}
 export fn larp_vram_existing_reserve(budget: u64) callconv(.C) u64 {
     return existingReserve(budget);
 }
@@ -188,4 +242,43 @@ test "shadow copy admission respects pending reservations and overflow" {
     try std.testing.expect(!canPlace(100, 60, 10, 11));
     try std.testing.expect(!canPlace(100, 81, 0, 0));
     try std.testing.expect(!canPlace(std.math.maxInt(u64), 2, std.math.maxInt(u64), 3));
+}
+
+test "streaming pressure ramps in time, uses hysteresis and releases for 16 GiB" {
+    var state: StreamingState = .{};
+    const b = Budget{ .capacity = 8 * gib, .budget = 8 * gib, .used = 7 * gib };
+    const threshold = limits(b);
+    const first = updateStreaming(b, &state, 250 * std.time.ns_per_ms);
+    try std.testing.expect(first > 1 and state.bias > 0 and state.bias < 0.5);
+    for (0..100) |_| _ = updateStreaming(b, &state, 250 * std.time.ns_per_ms);
+    try std.testing.expect(state.bias >= 0.5 and state.bias <= 1.5);
+    var lower = b;
+    lower.used = threshold.pressure_exit + 1;
+    _ = updateStreaming(lower, &state, 250 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u8, 1), state.pressured);
+    lower.used = threshold.pressure_exit;
+    const before = state.bias;
+    _ = updateStreaming(lower, &state, 250 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u8, 0), state.pressured);
+    try std.testing.expect(state.bias < before and state.bias > 0);
+    const unknown = Budget{ .capacity = 0, .budget = 0, .used = 0 };
+    const retained = state.bias;
+    _ = updateStreaming(unknown, &state, std.time.ns_per_s);
+    try std.testing.expectEqual(retained, state.bias);
+    const big = Budget{ .capacity = 16 * gib, .budget = 16 * gib, .used = 15 * gib };
+    try std.testing.expectEqual(@as(f32, 1), updateStreaming(big, &state, std.time.ns_per_s));
+    try std.testing.expectEqual(@as(f32, 0), state.bias);
+}
+
+test "distance scale stays monotonic and within mip shift endpoints" {
+    try std.testing.expectEqual(@as(f32, 1), distanceScale(0));
+    try std.testing.expectEqual(@as(f32, 2), distanceScale(0.5));
+    try std.testing.expectEqual(@as(f32, 4), distanceScale(1));
+    try std.testing.expectEqual(@as(f32, 8), distanceScale(1.5));
+    var previous: f32 = 0;
+    for (0..1501) |i| {
+        const value = distanceScale(@as(f32, @floatFromInt(i)) / 1000);
+        try std.testing.expect(value >= previous);
+        previous = value;
+    }
 }

@@ -51,10 +51,18 @@ struct VramBudget { capacity: u64, budget: u64, used: u64 }
 #[repr(C)]
 #[derive(Default)]
 struct VramLimits { target: u64, pressure_enter: u64, pressure_exit: u64, high_capacity: u8, valid: u8 }
+#[repr(C)]
+#[derive(Default)]
+struct VramStreaming { bias: f32, pressured: u8 }
+
+// Squared-distance multiplier read by the title's streaming-band hook.
+// This changes which mip levels are streamed; it does not rewrite samplers.
+static STREAMING_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
 
 unsafe extern "C" {
     fn larp_vram_can_grow(target: u64, used: u64, grown: u64, bytes: u64) -> u8;
     fn larp_vram_can_place(budget: u64, used: u64, reserved: u64, bytes: u64) -> u8;
+    fn larp_vram_streaming_update(budget: *const VramBudget, state: *mut VramStreaming, elapsed_ns: u64) -> f32;
     fn larp_vram_limits(budget: *const VramBudget, out: *mut VramLimits);
     fn larp_vram_existing_reserve(budget: u64) -> u64;
 }
@@ -163,6 +171,7 @@ struct Look {
     heaps: u64,
     /// Copy allocations admitted since this exact budget snapshot.
     placed: u64,
+    streaming: VramStreaming,
 }
 
 impl Look {
@@ -176,7 +185,7 @@ impl Look {
     }
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0, streaming: VramStreaming { bias: 0.0, pressured: 0 } });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -186,6 +195,8 @@ fn with_look<R>(f: impl FnOnce(&mut Look) -> R) -> ((Option<Figures>, u64), R) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let refresh = l.at.is_none_or(|at| l.frame != frame || at.elapsed() >= HELD);
     if refresh {
+        let now = Instant::now();
+        let elapsed_ns = l.at.map_or(0, |at| u64::try_from(now.duration_since(at).as_nanos()).unwrap_or(u64::MAX));
         let asked = ASKED.load(Relaxed);
         l.figures = crate::host::host().and_then(|h| {
             let [system, used, ..] = h.video_memory()?;
@@ -196,9 +207,15 @@ fn with_look<R>(f: impl FnOnce(&mut Look) -> R) -> ((Option<Figures>, u64), R) {
                 capacity: h.dedicated_video_memory(),
             })
         });
+        if let Some(figures) = l.figures {
+            let input = VramBudget { capacity: figures.capacity, budget: figures.budget, used: figures.used };
+            // SAFETY: repr(C) values remain valid and LOOK serializes state.
+            let scale = unsafe { larp_vram_streaming_update(&input, &mut l.streaming, elapsed_ns) };
+            STREAMING_SCALE.store(scale.to_bits(), Relaxed);
+        }
         l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
         l.placed = 0;
-        (l.frame, l.at) = (frame, Some(Instant::now()));
+        (l.frame, l.at) = (frame, Some(now));
         add(LOOKS, 1);
         if l.figures.is_some_and(|f| f.used > f.target()) { add(LOOKS_OVER, 1); }
     }
@@ -267,6 +284,13 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// The automatic squared-distance multiplier used by the streaming hook.
+/// A value of one preserves the title's distances. Existing samplers and
+/// already-loaded texture resources are not modified.
+pub fn streaming_distance_scale() -> f32 {
+    f32::from_bits(STREAMING_SCALE.load(Relaxed))
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -408,7 +432,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, Look, SPARES_ROOM, SPARES_TIGHT, larp_vram_can_grow, spare_blocks};
+    use super::{Figures, Look, SPARES_ROOM, SPARES_TIGHT, VramBudget, VramStreaming, larp_vram_can_grow, larp_vram_streaming_update, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
@@ -427,9 +451,21 @@ mod tests {
     }
 
     #[test]
+    fn zig_streaming_abi_ramps_for_pressure_and_restores_high_capacity() {
+        let mut state = VramStreaming::default();
+        let small = VramBudget { capacity: 8 * GB, budget: 8 * GB, used: 7 * GB };
+        let scale = unsafe { larp_vram_streaming_update(&small, &mut state, 250_000_000) };
+        assert!(scale > 1.0 && state.bias > 0.0 && state.bias < 0.5);
+        let big = VramBudget { capacity: 16 * GB, budget: 16 * GB, used: 15 * GB };
+        let scale = unsafe { larp_vram_streaming_update(&big, &mut state, 250_000_000) };
+        assert_eq!(scale, 1.0);
+        assert_eq!(state.bias, 0.0);
+    }
+
+    #[test]
     fn concurrent_copy_reservations_do_not_oversubscribe_one_snapshot() {
         let look = std::sync::Mutex::new(Look {
-            frame: 0, at: None, figures: figures(100, 60), heaps: 0, placed: 0,
+            frame: 0, at: None, figures: figures(100, 60), heaps: 0, placed: 0, streaming: Default::default(),
         });
         let accepted = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
