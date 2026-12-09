@@ -23,6 +23,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(vram_tests).step);
+    const vram_heap_tests = b.addTest(.{
+        .root_source_file = b.path("src/vram_heap.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(vram_heap_tests).step);
     const avx2_abi_tests = b.addTest(.{
         .root_source_file = b.path("src/bcpack_avx2.zig"),
         .target = target,
