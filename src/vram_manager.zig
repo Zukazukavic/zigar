@@ -1,0 +1,179 @@
+//! Allocation-free VRAM policy and candidate selection. This module does not
+//! own D3D12 objects or perform Evict, MakeResident, copies, or aliasing:
+//! callers must validate ownership and synchronize those operations on the GPU.
+const std = @import("std");
+
+const mib: u64 = 1024 * 1024;
+const gib: u64 = 1024 * mib;
+const margin: u64 = 600 * mib;
+
+/// Local capacity is the adapter's dedicated memory, not DXGI's process budget.
+/// A zero capacity/budget means unavailable information and returns invalid.
+pub const Budget = extern struct {
+    capacity: u64,
+    budget: u64,
+    used: u64,
+};
+pub const Limits = extern struct {
+    target: u64,
+    pressure_enter: u64,
+    pressure_exit: u64,
+    high_capacity: u8,
+    valid: u8,
+};
+
+fn percent(n: u64, p: u64) u64 {
+    // Quotient/remainder form does not overflow even for maxInt(u64).
+    return (n / 100) * p + (n % 100) * p / 100;
+}
+
+pub fn limits(b: Budget) Limits {
+    if (b.budget == 0) return .{ .target = 0, .pressure_enter = 0, .pressure_exit = 0, .high_capacity = 0, .valid = 0 };
+    // Missing capacity is conservative, not proof of a large GPU.
+    const high = b.capacity >= 16 * gib;
+    const ceiling = b.budget -| margin;
+    const target = @min(ceiling, percent(b.budget, if (high) 90 else 82));
+    return .{
+        .target = target,
+        .pressure_enter = target,
+        .pressure_exit = @min(target, percent(b.budget, if (high) 85 else 78)),
+        .high_capacity = @intFromBool(high),
+        .valid = 1,
+    };
+}
+
+/// Hysteresis is explicitly owned by the caller per adapter. Invalid DXGI
+/// data preserves the last state rather than assuming the GPU is empty.
+pub fn pressure(l: Limits, used: u64, previous: bool) bool {
+    if (l.valid == 0) return previous;
+    return if (previous) used > l.pressure_exit else used > l.pressure_enter;
+}
+
+/// Production compatibility limits during migration: keep the existing
+/// cache-retention and safety margins until the adaptive residency lifecycle
+/// is wired to real pageable owners and their fences.
+pub fn existingTarget(budget: u64) u64 {
+    return budget -| @max(budget / 16, 256 * mib);
+}
+pub fn existingReserve(budget: u64) u64 {
+    return std.math.clamp(budget / 16, 256 * mib, gib);
+}
+
+/// Existing heap-growth gate: allocations may only consume the measured
+/// target's remaining headroom. Subtraction avoids integer overflow.
+pub fn canGrow(target: u64, used: u64, grown: u64, bytes: u64) bool {
+    if (used > target) return false;
+    const headroom = target - used;
+    return grown <= headroom and bytes <= headroom - grown;
+}
+
+/// A caller-owned SoA view; no allocation or locks are performed here.
+/// A candidate must be independently pageable and not aliased, pinned,
+/// pending a copy, or referenced by a recording command list. The three
+/// fence values represent the last use on their respective queues.
+/// Flags are conservative: unknown capabilities must not set pageable.
+pub const CandidateView = extern struct {
+    last_touch: [*]const u64,
+    bytes: [*]const u64,
+    graphics_fence: [*]const u64,
+    compute_fence: [*]const u64,
+    copy_fence: [*]const u64,
+    flags: [*]const u8,
+    len: usize,
+};
+pub const Completed = extern struct { graphics: u64, compute: u64, copy: u64 };
+pub const pageable: u8 = 1;
+pub const pinned: u8 = 2;
+pub const recording: u8 = 4;
+pub const alias: u8 = 8;
+pub const copy_pending: u8 = 16;
+
+/// Returns an index, not a COM pointer. Caller must revalidate atomically
+/// with resource/command-list ownership before actually taking any action.
+/// The view must remain immutable for the duration of this function.
+pub fn oldest(view: CandidateView, completed: Completed) ?usize {
+    var best: ?usize = null;
+    for (0..view.len) |i| {
+        const flags = view.flags[i];
+        // Unknown future flags are not evidence that a resource is safe.
+        if (flags != pageable or view.bytes[i] == 0) continue;
+        if (view.graphics_fence[i] > completed.graphics or view.compute_fence[i] > completed.compute or view.copy_fence[i] > completed.copy) continue;
+        if (best == null or view.last_touch[i] < view.last_touch[best.?]) best = i;
+    }
+    return best;
+}
+
+export fn larp_vram_existing_target(budget: u64) callconv(.C) u64 {
+    return existingTarget(budget);
+}
+export fn larp_vram_existing_reserve(budget: u64) callconv(.C) u64 {
+    return existingReserve(budget);
+}
+export fn larp_vram_can_grow(target: u64, used: u64, grown: u64, bytes: u64) callconv(.C) u8 {
+    return @intFromBool(canGrow(target, used, grown, bytes));
+}
+export fn larp_vram_limits(b: *const Budget, out: *Limits) callconv(.C) void {
+    out.* = limits(b.*);
+}
+export fn larp_vram_pressure(l: *const Limits, used: u64, previous: u8) callconv(.C) u8 {
+    return @intFromBool(pressure(l.*, used, previous != 0));
+}
+/// SIZE_MAX means no candidate; indices are valid only for the supplied view.
+export fn larp_vram_oldest(view: *const CandidateView, done: *const Completed) callconv(.C) usize {
+    return oldest(view.*, done.*) orelse std.math.maxInt(usize);
+}
+
+test "8 GiB and 16 GiB policy follows live budget and margin" {
+    const small = limits(.{ .capacity = 8 * gib, .budget = 8 * gib, .used = 0 });
+    const large = limits(.{ .capacity = 16 * gib, .budget = 16 * gib, .used = 0 });
+    try std.testing.expectEqual(@as(u8, 0), small.high_capacity);
+    try std.testing.expectEqual(@as(u8, 1), large.high_capacity);
+    try std.testing.expectEqual(percent(8 * gib, 82), small.target);
+    try std.testing.expectEqual(percent(16 * gib, 90), large.target);
+    const constrained = limits(.{ .capacity = 16 * gib, .budget = 4 * gib, .used = 0 });
+    try std.testing.expectEqual(4 * gib - margin, constrained.target);
+    try std.testing.expect(limits(.{ .capacity = 8 * gib, .budget = 0, .used = 0 }).valid == 0);
+    try std.testing.expectEqual(@as(u64, 0), limits(.{ .capacity = 0, .budget = 100 * mib, .used = 0 }).target);
+    try std.testing.expectEqual(percent(std.math.maxInt(u64), 90), limits(.{ .capacity = 16 * gib, .budget = std.math.maxInt(u64), .used = 0 }).target);
+}
+
+test "pressure uses hysteresis and preserves state on unknown budget" {
+    const l = limits(.{ .capacity = 8 * gib, .budget = 8 * gib, .used = 0 });
+    try std.testing.expect(!pressure(l, l.pressure_enter, false));
+    try std.testing.expect(pressure(l, l.pressure_enter + 1, false));
+    try std.testing.expect(pressure(l, l.pressure_exit + 1, true));
+    try std.testing.expect(!pressure(l, l.pressure_exit, true));
+    const unknown = limits(.{ .capacity = 0, .budget = 0, .used = 0 });
+    try std.testing.expect(pressure(unknown, 0, true));
+    try std.testing.expect(!pressure(unknown, 0, false));
+}
+
+test "LRU excludes pinned, aliasing, recorded, copy and unfinished resources" {
+    const touches = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const sizes = [_]u64{1} ** 10;
+    const flags = [_]u8{ pageable | pinned, pageable | recording, pageable | alias, pageable | copy_pending, 0, pageable, pageable, pageable, pageable, pageable };
+    const graphics = [_]u64{ 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 };
+    const compute = [_]u64{ 0, 0, 0, 0, 0, 0, 2, 0, 0, 0 };
+    const copy = [_]u64{ 0, 0, 0, 0, 0, 0, 0, 2, 0, 0 };
+    const view = CandidateView{ .last_touch = &touches, .bytes = &sizes, .flags = &flags, .graphics_fence = &graphics, .compute_fence = &compute, .copy_fence = &copy, .len = touches.len };
+    try std.testing.expectEqual(@as(?usize, 8), oldest(view, .{ .graphics = 1, .compute = 1, .copy = 1 }));
+    try std.testing.expectEqual(@as(?usize, 5), oldest(view, .{ .graphics = 2, .compute = 2, .copy = 2 }));
+    var none = view;
+    none.len = 5;
+    try std.testing.expectEqual(@as(?usize, null), oldest(none, .{ .graphics = 10, .compute = 10, .copy = 10 }));
+}
+
+test "growth admission is bounded and overflow safe" {
+    try std.testing.expect(canGrow(100, 80, 10, 10));
+    try std.testing.expect(!canGrow(100, 80, 10, 11));
+    try std.testing.expect(!canGrow(100, 101, 0, 0));
+    try std.testing.expect(!canGrow(std.math.maxInt(u64), std.math.maxInt(u64) - 2, 1, std.math.maxInt(u64)));
+}
+
+test "production compatibility budget limits" {
+    try std.testing.expectEqual(@as(u64, 0), existingTarget(0));
+    try std.testing.expectEqual(@as(u64, 4 * gib - 256 * mib), existingTarget(4 * gib));
+    try std.testing.expectEqual(@as(u64, 15 * gib), existingTarget(16 * gib));
+    try std.testing.expectEqual(@as(u64, 256 * mib), existingReserve(2 * gib));
+    try std.testing.expectEqual(@as(u64, gib), existingReserve(32 * gib));
+}

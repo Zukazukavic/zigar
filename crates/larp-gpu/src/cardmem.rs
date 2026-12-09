@@ -46,6 +46,12 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+unsafe extern "C" {
+    fn larp_vram_can_grow(target: u64, used: u64, grown: u64, bytes: u64) -> u8;
+    fn larp_vram_existing_target(budget: u64) -> u64;
+    fn larp_vram_existing_reserve(budget: u64) -> u64;
+}
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,25 +124,19 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least 256 MiB.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        unsafe { larp_vram_existing_target(self.budget) }
     }
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between 256 MiB and 1 GiB.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        unsafe { larp_vram_existing_reserve(self.budget) }
     }
 }
-
-/// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
-/// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -256,7 +256,9 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    // The Zig policy uses checked headroom instead of potentially overflowing
+    // the aggregate. It does not own or evict any resource.
+    unsafe { larp_vram_can_grow(f.target(), f.used, grown, bytes) != 0 }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -381,9 +383,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, larp_vram_can_grow, spare_blocks};
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn zig_growth_admission_handles_boundaries_and_overflow() {
+        unsafe {
+            assert_eq!(larp_vram_can_grow(100, 80, 10, 10), 1);
+            assert_eq!(larp_vram_can_grow(100, 80, 10, 11), 0);
+            assert_eq!(larp_vram_can_grow(100, 101, 0, 0), 0);
+            assert_eq!(larp_vram_can_grow(u64::MAX, u64::MAX - 2, 1, u64::MAX), 0);
+        }
+    }
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
         Some(Figures { budget, system: budget, used })
