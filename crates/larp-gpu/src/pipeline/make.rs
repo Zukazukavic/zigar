@@ -1649,12 +1649,13 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
         unsafe extern "C" {
-            fn larp_pso_pool_create_v2(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8, u8), release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
+            fn larp_pso_pool_create_v2(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8, u8) -> u8, release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
             fn larp_pso_node_size() -> usize;
             fn larp_pso_node_align() -> usize;
             fn larp_pso_node_init(node: *mut c_void);
             fn larp_pso_pool_submit_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, generation: *mut u64) -> u8;
             fn larp_pso_pool_bump_node(pool: *mut c_void, node: *mut c_void, generation: u64) -> u8;
+            fn larp_pso_node_wait(node: *mut c_void, generation: u64, timeout_ns: u64) -> u8;
             fn larp_pso_pool_submit(pool: *mut c_void, token: usize, epoch: usize, priority: u8) -> u8;
             fn larp_pso_pool_destroy(pool: *mut c_void);
         }
@@ -1709,11 +1710,11 @@ mod tests {
                 unsafe { larp_pso_pool_destroy(self.raw) };
             }
         }
-        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u8, borrowed: u8) {
+        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u8, borrowed: u8) -> u8 {
             let hooks = unsafe { &*context.cast::<Hooks>() };
             hooks.started.store(true, Ordering::Release);
             while !hooks.allow.load(Ordering::Acquire) { std::thread::yield_now(); }
-            if borrowed != 0 {
+            let success = if borrowed != 0 {
                 // The managed link retains the Arc until reclaim, after both
                 // ring/overflow links and their hazard scans have completed.
                 let pending = unsafe { &*(token as *const Pending) };
@@ -1723,10 +1724,13 @@ mod tests {
                     1 => hooks.second_borrowed.store(token, Ordering::SeqCst),
                     _ => {},
                 }
+                u8::from(pending.made.get().is_some_and(|pipeline| pipeline.is_some()))
             } else {
                 drop(unsafe { Arc::from_raw(token as *const Pending) });
-            }
+                1
+            };
             hooks.completed.fetch_add(1, Ordering::SeqCst);
+            success
         }
         unsafe extern "C" fn reclaim(context: *mut c_void, token: usize) {
             let hooks = unsafe { &*context.cast::<Hooks>() };
@@ -1794,12 +1798,15 @@ mod tests {
         assert_eq!(unsafe { larp_pso_pool_bump_node(pool, node, generation) }, 1);
         assert_eq!(unsafe { larp_pso_pool_bump_node(pool, node, generation) }, 2);
         drop(submit);
-        drop(pending);
-        drop(ring_pending);
-        assert!(weak.upgrade().is_some());
-        assert!(ring_weak.upgrade().is_some());
+        hooks.allow.store(true, Ordering::Release);
+        // Each caller retains its own Arc while waiting; the scheduler's
+        // ownership may be reclaimed immediately after the callback finishes.
+        assert_eq!(unsafe { larp_pso_node_wait(node, generation, 10_000_000_000) }, 1);
+        assert_eq!(unsafe { larp_pso_node_wait(ring_node, ring_generation, 10_000_000_000) }, 2);
         assert_eq!(releases.load(Ordering::SeqCst), 0);
         drop(guard);
+        drop(pending);
+        drop(ring_pending);
         assert_eq!(hooks.completed.load(Ordering::SeqCst), 4098);
         assert_eq!(hooks.borrowed.load(Ordering::SeqCst), 2);
         assert_eq!(hooks.reclaimed.load(Ordering::SeqCst), 2);

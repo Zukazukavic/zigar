@@ -576,3 +576,13 @@ Elixir не является нативным C ABI компонентом в т
   поле узла внутри реального `Pending`, ABI v2 с borrowed/reclaim, saturate,
   bump и COM test doubles. Эта проверка не подключает scheduler к runtime:
   `TaskState` и `DualOverflow` ещё раздельны, рабочий make.rs остаётся Rust.
+- [~] Windows run 48230603144: ABI v2 тест с двумя реальными `Pending`
+  проверил bump для ring и overflow, LIFO приоритет, два reclaim и COM test
+  doubles; CI также проверяет, что тест действительно запущен. Это по-прежнему
+  feature-gated тест, не production: общая state machine и runtime-подключение
+  к `make.rs` остаются открытыми.
+- [~] Экспериментальный managed-узел теперь содержит `TaskState`: после
+  callback с явным кодом успеха/ошибки воркер публикует Ready/Failed и будит
+  futex; ABI ожидает результат по generation. В Windows FFI-тесте реальные
+  `Pending` с `Some`/`None` проверяют оба результата. Warmup в этот контур
+  ещё не переключён, production `make.rs` и fallback не изменены.

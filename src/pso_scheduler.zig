@@ -650,12 +650,14 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
         pub const Submit = enum { accepted, warm_full, defer_requested, stopped, not_started };
         pub const Priority = enum { warm, requested, bump };
         pub const Process = *const fn (*anyopaque, Work) void;
+        pub const ManagedProcess = *const fn (*anyopaque, Work) bool;
         pub const Overflow = DualOverflow(worker_count);
         pub const OverflowSubmit = union(enum) { ring: u64, overflow: u64, exhausted, busy, stopped, not_started, invalid };
         pub const Release = *const fn (*anyopaque, usize) void;
         queues: Queues,
         overflow: Overflow = .{},
         overflow_release: ?Release = null,
+        managed_process: ?ManagedProcess = null,
         // A futex epoch prevents missed wakeups without a pool-wide queue
         // mutex. Timed waits also bound the 32-bit epoch wraparound case.
         event: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -731,7 +733,7 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
         /// starting workers. The overflow callback borrows its token; release
         /// transfers ownership only after both links pass their hazard scans.
         pub fn submitRequestedNode(self: *Self, node: *Overflow.Node, token: usize, epoch: usize) OverflowSubmit {
-            if (token == 0 or self.overflow_release == null) return .invalid;
+            if (token == 0 or self.overflow_release == null or self.managed_process == null) return .invalid;
             if (self.stopping.load(.seq_cst)) return .stopped;
             if (!self.running.load(.seq_cst)) return .not_started;
             _ = self.publishers.fetchAdd(1, .seq_cst);
@@ -761,9 +763,9 @@ pub fn WorkerPool(comptime worker_count: usize, comptime requested_capacity: usi
             if (result == .accepted) self.notify(false);
             return result;
         }
-        fn processOverflow(ptr: *anyopaque, token: usize, epoch: usize) void {
+        fn processOverflow(ptr: *anyopaque, token: usize, epoch: usize) bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            self.process(self.context, .{ .token = token, .epoch = epoch, .requested = true, .borrowed = true });
+            return self.managed_process.?(self.context, .{ .token = token, .epoch = epoch, .requested = true, .borrowed = true });
         }
         fn collectOverflow(self: *Self) void {
             if (self.overflow_release) |release| self.overflow.collect(self.context, release);
@@ -893,7 +895,7 @@ test "failed warmup is retained as failure even when discard was allowed" {
 // with -lc so foreign-language callbacks run on pthread-compatible threads.
 const NativePool = WorkerPool(32, 4096, 131072);
 const NativeCallback = *const fn (?*anyopaque, usize, usize, u8) callconv(.C) void;
-const NativeCallbackV2 = *const fn (?*anyopaque, usize, usize, u8, u8) callconv(.C) void;
+const NativeCallbackV2 = *const fn (?*anyopaque, usize, usize, u8, u8) callconv(.C) u8;
 const NativeRelease = *const fn (?*anyopaque, usize) callconv(.C) void;
 const NativeContext = struct {
     pool: NativePool,
@@ -906,10 +908,14 @@ const NativeContext = struct {
         const self: *NativeContext = @ptrCast(@alignCast(ptr));
         self.release.?(self.user, token);
     }
+    fn processManaged(ptr: *anyopaque, work: NativePool.Work) bool {
+        const self: *NativeContext = @ptrCast(@alignCast(ptr));
+        return self.callback_v2.?(self.user, work.token, work.epoch, @intFromBool(work.requested), 1) != 0;
+    }
     fn process(ptr: *anyopaque, work: NativePool.Work) void {
         const self: *NativeContext = @ptrCast(@alignCast(ptr));
         if (self.callback_v2) |callback| {
-            callback(self.user, work.token, work.epoch, @intFromBool(work.requested), @intFromBool(work.borrowed));
+            _ = callback(self.user, work.token, work.epoch, @intFromBool(work.requested), @intFromBool(work.borrowed));
         } else {
             // The legacy API cannot submit overflow nodes.
             std.debug.assert(!work.borrowed);
@@ -932,13 +938,16 @@ export fn larp_pso_pool_create(user: ?*anyopaque, callback: NativeCallback, work
 }
 
 /// Version 2 distinguishes legacy callback-owned tokens from managed borrowed
-/// tokens. A managed token is released after all of its links are safe.
+/// tokens. For a borrowed token the callback returns 1 if its result was
+/// successfully published and 0 on failure, before the scheduler marks the
+/// generation Ready/Failed. A managed token is released after all links are safe.
 export fn larp_pso_pool_create_v2(user: ?*anyopaque, callback: NativeCallbackV2, release: NativeRelease, workers: usize) callconv(.C) ?*NativeContext {
     if (workers == 0 or workers > 32) return null;
     const ctx = std.heap.page_allocator.create(NativeContext) catch return null;
     ctx.* = .{ .pool = undefined, .user = user, .callback_v2 = callback, .release = release };
     ctx.pool.init(ctx, NativeContext.process);
     ctx.pool.overflow_release = NativeContext.releaseOverflow;
+    ctx.pool.managed_process = NativeContext.processManaged;
     ctx.pool.startCount(workers) catch {
         std.heap.page_allocator.destroy(ctx);
         return null;
@@ -975,6 +984,19 @@ export fn larp_pso_pool_bump_node(ctx: *NativeContext, node: *NativePool.Overflo
         .accepted => 1,
         .already_bumped => 2,
         .unavailable => 0,
+    };
+}
+
+/// Wait for a managed generation. The caller must hold an independent owner
+/// of the containing Pending for the entire wait. 1 ready, 2 failed,
+/// 3 stale/discarded, 4 timeout or invalid generation.
+export fn larp_pso_node_wait(node: *NativePool.Overflow.Node, generation: u64, timeout_ns: u64) callconv(.C) u8 {
+    if (generation > std.math.maxInt(u48)) return 4;
+    return switch (node.task.waitTerminal(@intCast(generation), timeout_ns)) {
+        .ready => 1,
+        .failed => 2,
+        .discarded_or_stale => 3,
+        .timed_out => 4,
     };
 }
 
@@ -1664,11 +1686,12 @@ pub fn DualOverflow(comptime consumers: usize) type {
             state: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
             token: usize = 0,
             work_epoch: usize = 0,
+            task: TaskState = .{},
         };
         pub const Admit = union(enum) { accepted: u64, busy, exhausted, invalid };
         pub const QueueAdmit = union(enum) { ring: u64, overflow: u64, busy, exhausted, invalid };
         pub const Bump = enum { accepted, already_bumped, unavailable };
-        pub const Process = *const fn (*anyopaque, usize, usize) void;
+        pub const Process = *const fn (*anyopaque, usize, usize) bool;
         pub const Release = *const fn (*anyopaque, usize) void;
         normal: Stack = .{},
         bumps: Stack = .{},
@@ -1698,6 +1721,10 @@ pub fn DualOverflow(comptime consumers: usize) type {
             }
             node.token = token;
             node.work_epoch = work_epoch;
+            // A generation is unique within this pool and never wraps.
+            // Only the winner of the link reservation initializes the task.
+            node.task.state.store(TaskState.pack(@intCast(gen), .requested), .release);
+            node.task.notify();
             node.state.store((gen << gen_shift) | link_unit | linked, .seq_cst);
             return .{ .accepted = gen };
         }
@@ -1758,7 +1785,10 @@ pub fn DualOverflow(comptime consumers: usize) type {
                 if (node.state.cmpxchgStrong(state, state | claimed, .seq_cst, .seq_cst)) |actual| {
                     state = actual;
                 } else {
-                    process(context, node.token, node.work_epoch);
+                    const gen: usize = @intCast(state >> gen_shift);
+                    if (!node.task.claim(gen, true)) unreachable;
+                    const success = process(context, node.token, node.work_epoch);
+                    if (node.task.finish(gen, false, success) != .retain) unreachable;
                     break;
                 }
             }
@@ -1803,10 +1833,11 @@ test "dual overflow prioritizes bumps and waits for both hazard scans" {
         processed: [4]usize = .{0, 0, 0, 0},
         n: usize = 0,
         releases: [4]usize = .{0, 0, 0, 0},
-        fn process(ptr: *anyopaque, token: usize, _: usize) void {
+        fn process(ptr: *anyopaque, token: usize, _: usize) bool {
             const t: *@This() = @ptrCast(@alignCast(ptr));
             t.processed[t.n] = token;
             t.n += 1;
+            return true;
         }
         fn release(ptr: *anyopaque, token: usize) void {
             const t: *@This() = @ptrCast(@alignCast(ptr));
@@ -1870,6 +1901,10 @@ test "worker pool handles requested overflow and drains retirement on stop" {
             const i = c.count.fetchAdd(1, .seq_cst);
             c.order[i] = work.token;
         }
+        fn processManaged(ctx: *anyopaque, work: P.Work) bool {
+            process(ctx, work);
+            return true;
+        }
         fn release(ctx: *anyopaque, token: usize) void {
             const c: *@This() = @ptrCast(@alignCast(ctx));
             std.debug.assert(token == 4);
@@ -1880,6 +1915,7 @@ test "worker pool handles requested overflow and drains retirement on stop" {
     var pool: P = undefined;
     pool.init(&context, C.process);
     pool.overflow_release = C.release;
+    pool.managed_process = C.processManaged;
     try pool.start();
     var nodes = [_]P.Overflow.Node{.{}} ** 4;
     try std.testing.expect(pool.submit(1, 10, .requested) == .accepted);
@@ -1902,7 +1938,7 @@ test "C ABI overflow separates borrowed process from ownership release" {
         borrowed: std.atomic.Value(usize) = .init(0),
         released: std.atomic.Value(usize) = .init(0),
         processed: std.atomic.Value(usize) = .init(0),
-        fn process(user: ?*anyopaque, token: usize, _: usize, _: u8, borrowed: u8) callconv(.C) void {
+        fn process(user: ?*anyopaque, token: usize, _: usize, _: u8, borrowed: u8) callconv(.C) u8 {
             const c: *@This() = @ptrCast(@alignCast(user.?));
             if (token == 1) {
                 c.entered.store(true, .release);
@@ -1910,6 +1946,7 @@ test "C ABI overflow separates borrowed process from ownership release" {
             }
             if (borrowed != 0) _ = c.borrowed.fetchAdd(1, .seq_cst);
             _ = c.processed.fetchAdd(1, .seq_cst);
+            return 1;
         }
         fn release(user: ?*anyopaque, _: usize) callconv(.C) void {
             const c: *@This() = @ptrCast(@alignCast(user.?));
@@ -1950,6 +1987,10 @@ test "intrusive bump of ring entry precedes FIFO and reclaims once" {
             c.order[c.n] = w.token;
             c.n += 1;
         }
+        fn processManaged(ptr: *anyopaque, work: P.Work) bool {
+            process(ptr, work);
+            return true;
+        }
         fn release(ptr: *anyopaque, token: usize) void {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.released[token] += 1;
@@ -1959,6 +2000,7 @@ test "intrusive bump of ring entry precedes FIFO and reclaims once" {
     var p: P = undefined;
     p.init(&c, C.process);
     p.overflow_release = C.release;
+    p.managed_process = C.processManaged;
     try p.start();
     var nodes = [_]P.Overflow.Node{.{}} ** 3;
     try std.testing.expect(p.submit(1, 0, .requested) == .accepted);
@@ -2003,10 +2045,11 @@ test "repeated bump coalesces and preserves insertion order" {
         order: [3]usize = .{ 0, 0, 0 },
         count: usize = 0,
         released: [4]usize = .{ 0, 0, 0, 0 },
-        fn process(ptr: *anyopaque, token: usize, _: usize) void {
+        fn process(ptr: *anyopaque, token: usize, _: usize) bool {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.order[c.count] = token;
             c.count += 1;
+            return true;
         }
         fn release(ptr: *anyopaque, token: usize) void {
             const c: *@This() = @ptrCast(@alignCast(ptr));
