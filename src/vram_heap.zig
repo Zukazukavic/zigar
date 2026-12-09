@@ -8,7 +8,7 @@ const std = @import("std");
 const vram = @import("vram_manager.zig");
 
 pub const Fences = vram.Completed;
-const State = enum(u8) { resident, evicting, evict_call, evicted, resident_call };
+const State = enum(u8) { resident, evicting, evict_call, evicted, resident_call, faulted };
 
 pub const Heap = struct {
     mutex: std.Thread.Mutex = .{},
@@ -34,12 +34,17 @@ pub const Heap = struct {
         self.allocations += 1;
         return true;
     }
-    pub fn removeAllocation(self: *Heap) bool {
+    pub fn removeAllocation(self: *Heap, done: Fences) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.state != .resident or self.leases != 0 or self.allocations == 0) return false;
+        if (self.state != .resident or self.leases != 0 or self.allocations == 0 or !self.completed(done)) return false;
         self.allocations -= 1;
         return true;
+    }
+
+    fn completed(self: *Heap, done: Fences) bool {
+        if (done.graphics == std.math.maxInt(u64) or done.compute == std.math.maxInt(u64) or done.copy == std.math.maxInt(u64)) return false;
+        return done.graphics >= self.last.graphics and done.compute >= self.last.compute and done.copy >= self.last.copy;
     }
 
     // A lease must have a stable address and be accessed by one owner. Its
@@ -87,18 +92,18 @@ pub const Heap = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.state != .evicting or self.generation != generation or self.leases != 0) return false;
-        if (done.graphics == std.math.maxInt(u64) or done.compute == std.math.maxInt(u64) or done.copy == std.math.maxInt(u64)) return false;
-        if (done.graphics < self.last.graphics or done.compute < self.last.compute or done.copy < self.last.copy) return false;
+        if (!self.completed(done)) return false;
         self.state = .evict_call;
         return true;
     }
-    // Execute the device call outside the lock. On failure the heap remains
-    // resident; a successful Evict prohibits new use until MakeResident.
+    // Execute the device call outside the lock. Failure leaves residency
+    // unknown, so quarantine it until the owner handles device recovery.
+    // A successful Evict prohibits new use until MakeResident.
     pub fn finishEvict(self: *Heap, generation: u64, success: bool) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.state != .evict_call or self.generation != generation) return false;
-        self.state = if (success) .evicted else .resident;
+        self.state = if (success) .evicted else .faulted;
         return true;
     }
     pub fn beginResident(self: *Heap) ?u64 {
@@ -161,6 +166,7 @@ test "mock device observes binding exclusion, multi-queue fences and recovery" {
     try std.testing.expect(!lease.release(.{ .graphics = 0, .compute = 0, .copy = 0 }));
     try std.testing.expect(!heap.claimEvict(generation, .{ .graphics = 5, .compute = 6, .copy = 9 }));
     try std.testing.expect(!heap.claimEvict(generation, .{ .graphics = 5, .compute = 7, .copy = 8 }));
+    try std.testing.expect(!heap.removeAllocation(.{ .graphics = 100, .compute = 100, .copy = 100 }));
     try std.testing.expect(!heap.claimEvict(generation, .{ .graphics = std.math.maxInt(u64), .compute = 7, .copy = 9 }));
     try std.testing.expect(heap.claimEvict(generation, .{ .graphics = 5, .compute = 7, .copy = 9 }));
     try std.testing.expect(!heap.claimEvict(generation, .{ .graphics = 5, .compute = 7, .copy = 9 }));
@@ -191,18 +197,21 @@ test "failed operations retain state, pinning and generation safety" {
     try std.testing.expect(!heap.cancelEvict(second));
     try std.testing.expect(heap.finishEvict(second, false));
     var lease: Lease = .{};
-    try std.testing.expect(heap.acquire(&lease));
-    try std.testing.expect(lease.release(.{ .graphics = 0, .compute = 0, .copy = 0 }));
-    const third = heap.beginEvict().?;
-    try std.testing.expect(heap.claimEvict(third, .{ .graphics = 0, .compute = 0, .copy = 0 }));
-    try std.testing.expect(heap.finishEvict(third, true));
-    const restore = heap.beginResident().?;
-    try std.testing.expect(heap.finishResident(restore, false));
     try std.testing.expect(!heap.acquire(&lease));
-    const retry = heap.beginResident().?;
-    try std.testing.expect(!heap.finishResident(restore, true));
-    try std.testing.expect(heap.finishResident(retry, true));
-    try std.testing.expect(heap.acquire(&lease));
+    try std.testing.expect(heap.beginEvict() == null);
+    // Continue with a fresh heap; failure cannot silently reopen the old one.
+    var retry_heap = Heap.init(true);
+    try std.testing.expect(retry_heap.addAllocation(true));
+    const third = retry_heap.beginEvict().?;
+    try std.testing.expect(retry_heap.claimEvict(third, .{ .graphics = 0, .compute = 0, .copy = 0 }));
+    try std.testing.expect(retry_heap.finishEvict(third, true));
+    const restore = retry_heap.beginResident().?;
+    try std.testing.expect(retry_heap.finishResident(restore, false));
+    try std.testing.expect(!retry_heap.acquire(&lease));
+    const retry = retry_heap.beginResident().?;
+    try std.testing.expect(!retry_heap.finishResident(restore, true));
+    try std.testing.expect(retry_heap.finishResident(retry, true));
+    try std.testing.expect(retry_heap.acquire(&lease));
     try std.testing.expect(lease.release(.{ .graphics = 0, .compute = 0, .copy = 0 }));
 }
 
@@ -236,4 +245,5 @@ test "existing recording publishes its fence after eviction starts" {
     try std.testing.expect(!heap.claimEvict(generation, .{ .graphics = 20, .compute = 11, .copy = 7 }));
     try std.testing.expect(heap.claimEvict(generation, .{ .graphics = 21, .compute = 11, .copy = 7 }));
     try std.testing.expect(heap.finishEvict(generation, false));
+    try std.testing.expect(!heap.acquire(&new_lease));
 }

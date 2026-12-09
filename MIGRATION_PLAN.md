@@ -811,8 +811,8 @@ Elixir не является нативным C ABI компонентом в т
 - [~] `src/vram_heap.zig`: реализован прототип сериализованного gate одной
   выделенной кучи с учётом allocations и recording leases, трёх независимых
   fence, блокировкой новых leases до проверки fence и generation-token для
-  Evict/MakeResident. Ошибка Evict возвращает resident; ошибка восстановления
-  оставляет evicted; асинхронное восстановление нельзя считать завершённым до
+  Evict/MakeResident. Ошибка Evict переводит кучу в faulted (состояние
+  residency неизвестно); ошибка восстановления оставляет evicted; асинхронное восстановление нельзя считать завершённым до
   его fence. Mock device и конкурентный тест пройдены локально (8/8 вместе с
   тестами policy, Debug и ReleaseFast; Windows cross-compile тестов).
   Этот gate ещё не имеет production-владельца и не вызывается из Rust/DX12:
