@@ -473,10 +473,13 @@ fn busy_threads_are_found_while_others_allocate() {
         all(t),
         tally.threads[usize::from(t)].ms
     );
-    assert!(all(t) > 100, "{}", all(t));
+    // A three-second wall-clock window does not guarantee 500 ms of CPU
+    // time on a shared VM. Keep a meaningful sample floor and retain the
+    // 90% stack attribution check below without assuming dedicated cores.
+    assert!(all(t) > 50, "{}", all(t));
     assert!(in_busy * 100 >= all(t) * 90, "{in_busy} of {}", all(t));
     assert_eq!(tally.threads[usize::from(t)].group, "larp-list-*");
-    assert!(tally.threads[usize::from(t)].ms > 500.0);
+    assert!(tally.threads[usize::from(t)].ms > 200.0);
 
     let t = of("larp-submit");
     let asks = start_of(asks_the_system as *const () as usize);

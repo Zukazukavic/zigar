@@ -49,7 +49,7 @@ fn register_compute(container: &[u8]) -> Arc<Shader> {
     };
     let mut out = std::ptr::null();
     assert_eq!(
-        create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out),
+        super::super::make::catalog_only(|| create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out)),
         crate::object::S_OK
     );
     assert!(!out.is_null());
@@ -69,7 +69,7 @@ fn register_graphics(vertex: &[u8], pixel: &[u8]) -> Vec<Arc<Shader>> {
     };
     let mut out = std::ptr::null();
     assert_eq!(
-        create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out),
+        super::super::make::catalog_only(|| create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out)),
         crate::object::S_OK
     );
     assert!(!out.is_null());

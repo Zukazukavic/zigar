@@ -997,7 +997,29 @@ fn queue(p: &Arc<Pending>) {
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
+// The catalog test registers synthetic, non-shader payloads through the real
+// creation entry points. They must not be compiled on the global worker pool.
+// The opt-out is scoped to that test thread, not shared with other tests.
+#[cfg(test)]
+thread_local! {
+    static CATALOG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn catalog_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { CATALOG_ONLY.with(|v| v.set(self.0)); }
+    }
+    CATALOG_ONLY.with(|v| {
+        let _reset = Reset(v.replace(true));
+        f()
+    })
+}
+
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
+    #[cfg(test)]
+    if CATALOG_ONLY.with(|v| v.get()) { return shared(p); }
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
