@@ -5,7 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
     println!("cargo:rerun-if-changed=../../src/pso_scheduler.zig");
     println!("cargo:rerun-if-env-changed=ZIG");
-    if std::env::var_os("CARGO_FEATURE_ZIG_PSO_PROTOTYPE").is_some() {
+    if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows" | "linux")) || std::env::var_os("CARGO_FEATURE_ZIG_PSO_PROTOTYPE").is_some() {
         let target = std::env::var("TARGET").expect("Cargo TARGET");
         let zig_target = match target.as_str() {
             "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
@@ -21,7 +21,7 @@ fn main() {
             .args(if target.contains("linux") { &["-fPIC"][..] } else { &[][..] })
             .arg(format!("-femit-bin={}", file.display()))
             .status().expect("install Zig 0.14.0-dev.2456 or set ZIG");
-        assert!(status.success(), "experimental Zig PSO library failed to compile");
+        assert!(status.success(), "Zig PSO library failed to compile");
         println!("cargo:rustc-link-search=native={}", out.display());
         println!("cargo:rustc-link-lib=static=larp_zig_pso");
         if target.contains("windows") {

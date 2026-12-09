@@ -18,7 +18,7 @@
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
-//! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
+//! that blob on a worker when first requested. Kept
 //! alive, each of the 95,000 held its own cache of the driver's code and
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
@@ -26,24 +26,48 @@
 //!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
-//! slowest to make again from a blob, a thread that dispatches with one not
-//! made makes it itself, and a dispatch dropped meanwhile loses what later
+//! slowest to make again from a blob, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+use std::ffi::c_void;
+unsafe extern "C" {
+    fn larp_pso_managed_create_configured(user: *mut c_void, compile: unsafe extern "C" fn(*mut c_void, usize, u64, u8, *mut usize) -> u8, dispose: unsafe extern "C" fn(*mut c_void, usize), release: unsafe extern "C" fn(*mut c_void, usize), publish: unsafe extern "C" fn(*mut c_void, usize, u64, usize, u8) -> u8, workers: usize, stack_size: usize) -> *mut c_void;
+    fn larp_pso_managed_task_size() -> usize;
+    fn larp_pso_managed_task_align() -> usize;
+    fn larp_pso_managed_task_init(task: *mut c_void);
+    fn larp_pso_managed_warm(pool: *mut c_void, task: *mut c_void, token: usize) -> u8;
+    fn larp_pso_managed_request(pool: *mut c_void, task: *mut c_void, token: usize) -> u8;
+    fn larp_pso_managed_bump(pool: *mut c_void, task: *mut c_void) -> u8;
+    fn larp_pso_managed_wait(pool: *mut c_void, task: *mut c_void, timeout_ns: u64, result: *mut usize) -> u8;
+}
+
+// ABI storage, initialized only after Pending has a stable Arc
+// address. The Zig-reported size and alignment are checked before use.
+#[repr(C, align(16))]
+struct ZigPsoTestNode(std::cell::UnsafeCell<[std::mem::MaybeUninit<u8>; 256]>);
+
+impl ZigPsoTestNode {
+    fn new() -> Self { Self(std::cell::UnsafeCell::new([std::mem::MaybeUninit::uninit(); 256])) }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
-    queue_state: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    zig_task: ZigPsoTestNode,
+    zig_task_init: Once,
+    fallback_lock: Mutex<()>,
+    #[cfg(test)]
+    zig_test_node: ZigPsoTestNode,
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -81,7 +105,11 @@ impl Pending {
         Pending {
             shaders,
             graphics,
-            queue_state: AtomicU8::new(NOT_QUEUED),
+            zig_task: ZigPsoTestNode::new(),
+            zig_task_init: Once::new(),
+            fallback_lock: Mutex::new(()),
+            #[cfg(test)]
+            zig_test_node: ZigPsoTestNode::new(),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -101,7 +129,11 @@ impl Pending {
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
-            queue_state: AtomicU8::new(NOT_QUEUED),
+            zig_task: ZigPsoTestNode::new(),
+            zig_task_init: Once::new(),
+            fallback_lock: Mutex::new(()),
+            #[cfg(test)]
+            zig_test_node: ZigPsoTestNode::new(),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -119,26 +151,24 @@ impl Pending {
         &self.key
     }
 
-    /// Makes the host pipeline, and keeps it if it is a compute pipeline,
-    /// if a draw has asked for it or if it cannot be made (which is kept
-    /// as the answer); a graphics pipeline nothing has asked for is
-    /// released, its blob on disk, and stands as not queued again. That
-    /// choice is made under the queue's lock, where a first ask queues it
-    /// ([`start`]): an ask before the choice is seen by it, and one after
-    /// finds the pipeline not queued.
-    pub(super) fn make(&self) {
-        if self.made.get().is_some() {
-            return;
-        }
-        if let Some(why) = left_out(&self.shaders) {
-            tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-            return;
-        }
-        let host = || match &self.base {
+    /// The intrusive task is initialized only after the Pending is held in a
+    /// stable Arc allocation. Callers retain their Arc across every ABI call.
+    fn managed_task(&self) -> *mut std::ffi::c_void {
+        let task = self.zig_task.0.get().cast::<std::ffi::c_void>();
+        self.zig_task_init.call_once(|| unsafe { larp_pso_managed_task_init(task) });
+        task
+    }
+
+    /// Compile without publishing the result to `made`. The returned COM
+    /// objects remain owned by this invocation until its caller decides to
+    /// publish or discard them. `passed` distinguishes the warm-blob shortcut
+    /// from a real driver/translation failure.
+    fn compile_staged(&self, warming: bool) -> (Option<HostPipeline>, bool) {
+        super::blobs::unless_on_disk(warming, || self.compile_host())
+    }
+
+    fn compile_host(&self) -> Option<HostPipeline> {
+        match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
@@ -149,68 +179,119 @@ impl Pending {
                 }
                 made
             }
-        };
-        // A graphics pipeline nothing has asked for is made only for its
-        // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`): at a start after the
-        // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
-        // (two runs: 17 GB of blobs read). A draw asking for it
-        // since makes it now; one asking later finds it released.
-        let warming = !self.computes()
-            && !self.used.load(Ordering::Relaxed)
-            && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
-        if passed {
-            let released = {
-                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-                if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        }
+    }
+
+    /// Borrowed managed-ABI callback. The scheduler owns a separate Arc token
+    /// until reclaim; the staged Box is either published or disposed by Zig.
+    unsafe extern "C" fn zig_compile(_: *mut std::ffi::c_void, token: usize, _: u64, requested: u8, out: *mut usize) -> u8 {
+        let pending = unsafe { &*(token as *const Pending) };
+        thread_local! {
+            static PRIORITY: () = {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                !asked
             };
-            if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+        }
+        PRIORITY.with(|_| {});
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        let began = Instant::now();
+        // No Rust panic may cross the C ABI. A failed compile is retained as
+        // failure, rather than misclassified as a discardable warmup.
+        let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(why) = left_out(&pending.shaders) {
+                tracing::info!(pipeline = %pending.key, reason = why, "pipeline: left out");
+                return 0;
+            }
+            let discardable = requested == 0 && !pending.computes() && !pending.used.load(Ordering::Relaxed);
+            let (made, passed) = pending.compile_staged(discardable);
+            if passed { return 3; }
+            let Some(made) = made else { return 0; };
+            unsafe { *out = Box::into_raw(Box::new(made)) as usize; }
+            if discardable { 2 } else { 1 }
+        })).unwrap_or(0);
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+        WORKER_NS[1].fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        status
+    }
+
+    /// Runs under the Zig queue mutex: no driver call, COM release, blocking,
+    /// pool reentry or unwinding. On rejection the original pointer remains
+    /// owned by Zig so its dispose callback can release it outside the lock.
+    unsafe extern "C" fn zig_publish(_: *mut std::ffi::c_void, token: usize, _: u64, result: usize, success: u8) -> u8 {
+        let pending = unsafe { &*(token as *const Pending) };
+        if success == 0 {
+            return u8::from(pending.made.set(None).is_ok());
+        }
+        if result == 0 { return 0; }
+        let pipeline = unsafe { Box::from_raw(result as *mut HostPipeline) };
+        match pending.made.set(Some(pipeline)) {
+            Ok(()) => {
+                let counter = if pending.computes() { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+                counter.fetch_add(1, Ordering::Relaxed);
+                1
+            },
+            Err(Some(pipeline)) => { let _ = Box::into_raw(pipeline); 0 },
+            Err(None) => unreachable!(),
+        }
+    }
+
+    unsafe extern "C" fn zig_dispose(_: *mut std::ffi::c_void, result: usize) {
+        if result != 0 {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(result as *mut HostPipeline) });
+        }
+    }
+
+    unsafe extern "C" fn zig_reclaim(_: *mut std::ffi::c_void, token: usize) {
+        let pending = unsafe { Arc::from_raw(token as *const Pending) };
+        if pending.made.get().is_none() && pending.asked.load(Ordering::Relaxed) == u64::MAX
+            && !pending.computes() && !pending.used.load(Ordering::Relaxed) {
+            pending.warmed.store(true, Ordering::Relaxed);
+        }
+        drop(pending);
+        finished();
+    }
+
+    /// Synchronous fallback used only when the managed pool cannot start or
+    /// its generation space is exhausted. Requests set `asked` before taking
+    /// this lock, so a request racing a discarded warmup compiles afterwards.
+    pub(super) fn make(&self) {
+        let _held = self.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.made.get().is_some() { return; }
+        struct FallbackActivity;
+        impl Drop for FallbackActivity {
+            fn drop(&mut self) { HERE_NOW.fetch_sub(1, Ordering::Relaxed); }
+        }
+        HERE_NOW.fetch_add(1, Ordering::Relaxed);
+        MADE_HERE.fetch_add(1, Ordering::Relaxed);
+        let _activity = FallbackActivity;
+        if let Some(why) = left_out(&self.shaders) {
+            tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            let _ = self.made.set(None);
+            return;
+        }
+        let warming = !self.computes() && !self.used.load(Ordering::Relaxed)
+            && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let (mut made, passed) = self.compile_staged(warming);
+        if passed {
+            if self.asked.load(Ordering::Relaxed) == u64::MAX {
+                self.warmed.store(true, Ordering::Relaxed);
                 return;
             }
-            made = host();
+            made = self.compile_host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || self.used.load(Ordering::Relaxed) || {
-            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            }
-            asked
-        };
-        if keep {
+        if made.is_none() || compute || self.used.load(Ordering::Relaxed) || self.asked.load(Ordering::Relaxed) != u64::MAX {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(Box::new));
         } else {
+            self.warmed.store(true, Ordering::Relaxed);
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
-        }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
-        #[cfg(feature = "diagnostics")]
-        if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            tracing::debug!(
-                count,
-                first,
-                last,
-                shaders = %self.named(),
-                "pipeline: made after draws or dispatches with it were dropped while it was being made"
-            );
         }
     }
 
@@ -239,6 +320,65 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// Run an offline batch on a managed pool. `None` means pool
+/// initialization failed, so the caller may use its existing synchronous
+/// fallback. Accepted tasks keep their Arc token until release; the batch only
+/// completes after every accepted callback and disposal have returned.
+pub(super) fn precompile_managed(todo: &[Arc<Pending>], jobs: usize, progress: &AtomicUsize) -> Option<Result<(), String>> {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn larp_pso_managed_task_size() -> usize;
+        fn larp_pso_managed_task_align() -> usize;
+        fn larp_pso_managed_task_init(task: *mut c_void);
+        fn larp_pso_managed_warm(pool: *mut c_void, task: *mut c_void, token: usize) -> u8;
+        fn larp_pso_managed_destroy(pool: *mut c_void);
+    }
+    struct Batch<'a> { remaining: Mutex<usize>, done: Condvar, progress: &'a AtomicUsize }
+    unsafe extern "C" fn release(context: *mut c_void, token: usize) {
+        // SAFETY: batch lives until destroy joins every worker; each accepted
+        // token is exactly one Arc::into_raw and is returned once here.
+        let batch = unsafe { &*context.cast::<Batch<'_>>() };
+        drop(unsafe { Arc::from_raw(token as *const Pending) });
+        batch.progress.fetch_add(1, Ordering::Relaxed);
+        let mut remaining = batch.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        *remaining -= 1;
+        if *remaining == 0 { batch.done.notify_all(); }
+    }
+    struct Pool(*mut c_void);
+    impl Drop for Pool {
+        fn drop(&mut self) { unsafe { larp_pso_managed_destroy(self.0) } }
+    }
+    if todo.is_empty() { return Some(Ok(())); }
+    if unsafe { larp_pso_managed_task_size() } > std::mem::size_of::<ZigPsoTestNode>()
+        || unsafe { larp_pso_managed_task_align() } > std::mem::align_of::<ZigPsoTestNode>() {
+        return Some(Err("managed PSO task storage has an incompatible layout".into()));
+    }
+    let batch = Batch { remaining: Mutex::new(todo.len()), done: Condvar::new(), progress };
+    let pool = unsafe { larp_pso_managed_create_configured(std::ptr::from_ref(&batch).cast_mut().cast(), Pending::zig_compile, Pending::zig_dispose, release, Pending::zig_publish, jobs.clamp(1, 32), worker_stack().unwrap_or(0)) };
+    if pool.is_null() { return None; }
+    let guard = Pool(pool);
+    let mut submitted = 0usize;
+    for pending in todo {
+        // Each offline Pending is new and never submitted elsewhere. The Arc
+        // keeps its embedded ABI storage stable until the pool is drained.
+        let task = pending.managed_task();
+        let token = Arc::into_raw(Arc::clone(pending)) as usize;
+        if unsafe { larp_pso_managed_warm(pool, task, token) } != 1 {
+            drop(unsafe { Arc::from_raw(token as *const Pending) });
+            break;
+        }
+        submitted += 1;
+    }
+    let mut remaining = batch.remaining.lock().unwrap_or_else(|e| e.into_inner());
+    *remaining -= todo.len() - submitted;
+    while *remaining != 0 {
+        remaining = batch.done.wait(remaining).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(remaining);
+    drop(guard);
+    Some(if submitted == todo.len() { Ok(()) } else { Err("managed PSO precompile submission failed".into()) })
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -324,8 +464,6 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -382,7 +520,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -558,16 +696,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
-        make_here(p);
-    } else {
+    {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            until_made(p, Duration::from_secs(1));
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -727,58 +860,15 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+    if let Some(pool) = managed_pool() {
+        unsafe { larp_pso_managed_bump(pool, p.managed_task()); }
     }
 }
 
-/// A draw or dispatch keeps what it would write when its pipeline is still
-/// being made:
-///
-/// - A graphics pipeline no worker has taken yet is made by the title's
-///   thread that waits for it, within the frame's wait ([`wait`]), not
-///   behind the queued ones. In one run the workers were
-///   at the compute programs a change had made new (1,757 queued), and the
-///   decoration bake's first draw (`PS_BakeDecorations`) waited
-///   its 500 ms for one of them to come free and was dropped: its pipeline
-///   was made 0.8 s after its first bind, the driver's part in 11 ms.
-///   Graphics pipelines took a driver at most 2.1 s in those runs
-///   (90% under 0.45 s); compute pipelines up to 14 s (90% under 2.6 s),
-///   and are left to the workers.
-/// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
-///   past the frame's wait ([`wait_lasting`]).
-///
-/// Takes `p` from the queue for the calling thread to make, if it is queued
-/// and no worker has taken it ([`Queue::pop`] passes it over then); whether
-/// it did.
-fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
-        return false;
-    }
-    p.queue_state.store(MAKING, Ordering::Relaxed);
-    true
-}
-
-/// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
-/// and the last one made says the queue ran out as a worker would (in one run
-/// title threads made the last ones of world entry, and the "all
-/// made" line after it never came).
-fn make_here(p: &Pending) {
-    HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
-    HERE_NOW.fetch_sub(1, Ordering::Relaxed);
-    MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
-}
-
-/// Pipelines made by the title's threads that waited for them ([`claim`]).
+/// Pipelines made by the title's threads in the fallback path.
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
-/// Title threads making a pipeline now ([`make_here`]), workers making one
-/// now, and workers started ([`workers`]).
+/// Title threads making a fallback pipeline now, workers making one now,
+/// and workers started.
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
@@ -832,12 +922,8 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        bump(p);
-        until_made(p, left);
-    }
+    bump(p);
+    until_made(p, left);
     let waited = started.elapsed().min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -869,15 +955,11 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    if p.made.get().is_some() || left.is_zero() { return; }
+    if let Some(pool) = managed_pool() {
+        let mut result = 0usize;
+        let timeout = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
+        unsafe { larp_pso_managed_wait(pool, p.managed_task(), timeout, &mut result); }
     }
 }
 
@@ -915,7 +997,29 @@ fn queue(p: &Arc<Pending>) {
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
+// The catalog test registers synthetic, non-shader payloads through the real
+// creation entry points. They must not be compiled on the global worker pool.
+// The opt-out is scoped to that test thread, not shared with other tests.
+#[cfg(test)]
+thread_local! {
+    static CATALOG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn catalog_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { CATALOG_ONLY.with(|v| v.set(self.0)); }
+    }
+    CATALOG_ONLY.with(|v| {
+        let _reset = Reset(v.replace(true));
+        f()
+    })
+}
+
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
+    #[cfg(test)]
+    if CATALOG_ONLY.with(|v| v.get()) { return shared(p); }
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
@@ -1243,18 +1347,12 @@ fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
-        // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
-            make_here(p);
-        } else {
-            until_made(p, left);
-        }
+        until_made(p, left);
     });
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
-/// worker to finish `p`, never calling `make_here()` on the title thread.
+/// worker to finish `p`, without compiling on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -1264,88 +1362,46 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 }
 
 /// Where a pipeline stands with the makers.
-const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
-/// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
+/// A draw or dispatch asks for it now.
 const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
 
-struct Queue {
-    queued: VecDeque<Arc<Pending>>,
-    requested: VecDeque<Arc<Pending>>,
+/// The pool is intentionally process-lifetime: Pending references and in-flight
+/// callbacks can outlive any individual title pipeline wrapper.
+fn managed_pool() -> Option<*mut c_void> {
+    static POOL: OnceLock<usize> = OnceLock::new();
+    let raw = *POOL.get_or_init(|| {
+        if unsafe { larp_pso_managed_task_size() } > std::mem::size_of::<ZigPsoTestNode>()
+            || unsafe { larp_pso_managed_task_align() } > std::mem::align_of::<ZigPsoTestNode>() { return 0; }
+        let count = worker_count();
+        let pool = unsafe { larp_pso_managed_create_configured(std::ptr::null_mut(), Pending::zig_compile, Pending::zig_dispose, Pending::zig_reclaim, Pending::zig_publish, count, worker_stack().unwrap_or(0)) };
+        if !pool.is_null() { WORKERS.store(count as u64, Ordering::Relaxed); }
+        pool as usize
+    });
+    (raw != 0).then_some(raw as *mut c_void)
 }
 
-impl Queue {
-    const fn new() -> Self {
-        Self {
-            queued: VecDeque::new(),
-            requested: VecDeque::new(),
-        }
-    }
-
-    /// Queues a pipeline, or puts a queued one among those asked for.
-    /// Returns whether it is new to the queue, or `None` if nothing changed.
-    fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
-            return None;
-        }
-        p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
-            self.requested.push_back(p.clone());
-        } else {
-            self.queued.push_back(p.clone());
-        }
-        Some(prev == NOT_QUEUED)
-    }
-
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
-    }
-}
-
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
-
-/// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
-/// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    let Some(pool) = managed_pool() else {
+        // Only pool initialization failure runs the synchronous fallback.
+        p.make();
         return;
-    }
-    if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
-        }
-        return;
-    }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
-        }
-        AVAILABLE.notify_one();
-    }
-}
-
-fn next() -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(p) = queue.pop() {
-            return p;
-        }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    };
+    let task = p.managed_task();
+    let token = Arc::into_raw(Arc::clone(p)) as usize;
+    // Reserve before publication: a worker may finish before submit returns.
+    PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    let status = unsafe {
+        if priority == REQUESTED { larp_pso_managed_request(pool, task, token) }
+        else { larp_pso_managed_warm(pool, task, token) }
+    };
+    if status != 1 {
+        drop(unsafe { Arc::from_raw(token as *const Pending) });
+        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 { say_drained(); }
+        // The process-lifetime pool is never stopped. A requested rejection
+        // here is the explicitly allowed generation/order exhaustion fallback.
+        if priority == REQUESTED && status == 0 { p.make(); }
     }
 }
 
@@ -1397,48 +1453,6 @@ fn worker_stack() -> Option<usize> {
         Some(mb) => Some(mb.min(1024) << 20),
         None => crate::host::on_wine().then_some(64 << 20),
     }
-}
-
-/// Starts the workers ([`worker_count`]) on first use.
-fn workers() -> bool {
-    static RUNNING: OnceLock<bool> = OnceLock::new();
-    *RUNNING.get_or_init(|| {
-        let mut running = false;
-        let workers = worker_count();
-        for i in 0..workers {
-            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
-            if let Some(stack) = worker_stack() {
-                builder = builder.stack_size(stack);
-            }
-            let spawned = builder.spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    loop {
-                        let asked = Instant::now();
-                        let p = next();
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
-            }
-        }
-        running
-    })
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -1538,40 +1552,6 @@ fn preload_done(made: u64) {
 mod tests {
     use super::*;
 
-    // These use an isolated queue: no host device or worker threads are
-    // required, so they also run on the hosted Windows builder.
-    #[test]
-    fn queue_prioritizes_requests_and_discards_promoted_entries() {
-        let mut queue = Queue::new();
-        let queued = Arc::new(Pending::new(Vec::new(), None));
-        let promoted = Arc::new(Pending::new(Vec::new(), None));
-        let requested = Arc::new(Pending::new(Vec::new(), None));
-        assert_eq!(queue.push(&queued, QUEUED), Some(true));
-        assert_eq!(queue.push(&promoted, QUEUED), Some(true));
-        assert_eq!(queue.push(&promoted, QUEUED), None);
-        assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
-        assert_eq!(queue.push(&requested, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &promoted));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &queued));
-        assert!(queue.pop().is_none());
-        assert_eq!(queue.push(&promoted, REQUESTED), None);
-    }
-
-    #[test]
-    fn queue_discards_entries_claimed_before_worker_pop() {
-        let mut queue = Queue::new();
-        let stale = Arc::new(Pending::new(Vec::new(), None));
-        let live = Arc::new(Pending::new(Vec::new(), None));
-        assert_eq!(queue.push(&stale, QUEUED), Some(true));
-        assert_eq!(queue.push(&stale, REQUESTED), Some(false));
-        assert_eq!(queue.push(&live, QUEUED), Some(true));
-        // Equivalent to a title-thread claim while holding the queue lock.
-        stale.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &live));
-        assert!(queue.pop().is_none());
-    }
-
     /// Exercises the actual Pending ownership layout through the prototype
     /// Zig pool. COM objects below are test doubles, never a driver PSO.
     #[cfg(feature = "zig-pso-prototype")]
@@ -1584,9 +1564,27 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
         unsafe extern "C" {
-            fn larp_pso_pool_create(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8), workers: usize) -> *mut c_void;
+            fn larp_pso_pool_create_v3(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u64, u8, u8) -> u8, finalize: unsafe extern "C" fn(*mut c_void, usize, u64, u8), release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
+            fn larp_pso_node_size() -> usize;
+            fn larp_pso_node_align() -> usize;
+            fn larp_pso_node_init(node: *mut c_void);
+            fn larp_pso_pool_submit_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, generation: *mut u64) -> u8;
+            fn larp_pso_pool_bump_node(pool: *mut c_void, node: *mut c_void, generation: u64) -> u8;
+            fn larp_pso_pool_submit_warm_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, generation: *mut u64) -> u8;
+            fn larp_pso_pool_request_warm_node(pool: *mut c_void, node: *mut c_void, generation: u64) -> u8;
+            fn larp_pso_node_wait(node: *mut c_void, generation: u64, timeout_ns: u64) -> u8;
             fn larp_pso_pool_submit(pool: *mut c_void, token: usize, epoch: usize, priority: u8) -> u8;
             fn larp_pso_pool_destroy(pool: *mut c_void);
+            fn larp_pso_managed_create(user: *mut c_void, compile: unsafe extern "C" fn(*mut c_void, usize, u64, u8, *mut usize) -> u8, dispose: unsafe extern "C" fn(*mut c_void, usize), release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
+            fn larp_pso_managed_create_published(user: *mut c_void, compile: unsafe extern "C" fn(*mut c_void, usize, u64, u8, *mut usize) -> u8, dispose: unsafe extern "C" fn(*mut c_void, usize), release: unsafe extern "C" fn(*mut c_void, usize), publish: unsafe extern "C" fn(*mut c_void, usize, u64, usize, u8) -> u8, workers: usize) -> *mut c_void;
+            fn larp_pso_managed_task_size() -> usize;
+            fn larp_pso_managed_task_align() -> usize;
+            fn larp_pso_managed_task_init(task: *mut c_void);
+            fn larp_pso_managed_warm(pool: *mut c_void, task: *mut c_void, token: usize) -> u8;
+            fn larp_pso_managed_request(pool: *mut c_void, task: *mut c_void, token: usize) -> u8;
+            fn larp_pso_managed_wait(pool: *mut c_void, task: *mut c_void, timeout_ns: u64, result: *mut usize) -> u8;
+            fn larp_pso_managed_take_result(pool: *mut c_void, task: *mut c_void) -> usize;
+            fn larp_pso_managed_destroy(pool: *mut c_void);
         }
 
         // Only IUnknown::Release is called by this test. This object is not
@@ -1623,39 +1621,109 @@ mod tests {
         fn fake(releases: &Arc<AtomicUsize>) -> *mut c_void {
             Box::into_raw(Box::new(FakeCom { vtable: &VTABLE, refs: AtomicU32::new(1), releases: Arc::clone(releases) })).cast()
         }
-        struct Hooks { allow: AtomicBool, started: AtomicBool, completed: AtomicUsize }
+        struct Hooks {
+            allow: AtomicBool,
+            started: AtomicBool,
+            warm_started: AtomicBool,
+            completed: AtomicUsize,
+            borrowed: AtomicUsize,
+            reclaimed: AtomicUsize,
+            first_borrowed: AtomicUsize,
+            second_borrowed: AtomicUsize,
+            staged_owner: AtomicUsize,
+            staged: Mutex<Option<super::super::host::HostPipeline>>,
+            discard_entered: AtomicBool,
+            hold_discard: AtomicBool,
+        }
+        impl Hooks {
+            fn new() -> Self {
+                Self {
+                    allow: AtomicBool::new(false), started: AtomicBool::new(false),
+                    warm_started: AtomicBool::new(false), completed: AtomicUsize::new(0),
+                    borrowed: AtomicUsize::new(0), reclaimed: AtomicUsize::new(0),
+                    first_borrowed: AtomicUsize::new(0), second_borrowed: AtomicUsize::new(0),
+                    staged_owner: AtomicUsize::new(0), staged: Mutex::new(None),
+                    discard_entered: AtomicBool::new(false), hold_discard: AtomicBool::new(false),
+                }
+            }
+        }
         struct Pool<'a> { raw: *mut c_void, hooks: &'a Hooks }
         impl Drop for Pool<'_> {
             fn drop(&mut self) {
                 self.hooks.allow.store(true, Ordering::Release);
+                self.hooks.hold_discard.store(false, Ordering::Release);
                 unsafe { larp_pso_pool_destroy(self.raw) };
             }
         }
-        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u8) {
-            // One accepted token owns exactly one Arc::into_raw reference.
+        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u64, requested: u8, borrowed: u8) -> u8 {
             let hooks = unsafe { &*context.cast::<Hooks>() };
+            if borrowed != 0 && requested == 0 { hooks.warm_started.store(true, Ordering::Relaxed); }
             hooks.started.store(true, Ordering::Release);
             while !hooks.allow.load(Ordering::Acquire) { std::thread::yield_now(); }
-            let pending = unsafe { Arc::from_raw(token as *const Pending) };
+            let success = if borrowed != 0 {
+                // The managed link retains the Arc until reclaim, after both
+                // ring/overflow links and their hazard scans have completed.
+                let pending = unsafe { &*(token as *const Pending) };
+                let staged = hooks.staged_owner.load(Ordering::Acquire) == token;
+                if !staged { assert!(pending.made.get().is_some()); }
+                match hooks.borrowed.fetch_add(1, Ordering::SeqCst) {
+                    0 => hooks.first_borrowed.store(token, Ordering::SeqCst),
+                    1 => hooks.second_borrowed.store(token, Ordering::SeqCst),
+                    _ => {},
+                }
+                if staged { 2 } else { u8::from(pending.made.get().is_some_and(|pipeline| pipeline.is_some())) }
+            } else {
+                drop(unsafe { Arc::from_raw(token as *const Pending) });
+                1
+            };
             hooks.completed.fetch_add(1, Ordering::SeqCst);
-            drop(pending);
+            success
+        }
+        // Test-only staged result; production has not adopted this protocol.
+        unsafe extern "C" fn finalize(context: *mut c_void, token: usize, _: u64, keep: u8) {
+            let hooks = unsafe { &*context.cast::<Hooks>() };
+            if hooks.staged_owner.load(Ordering::Acquire) != token { return; }
+            let pipeline = hooks.staged.lock().unwrap().take();
+            if keep != 0 {
+                let pending = unsafe { &*(token as *const Pending) };
+                assert!(pending.made.set(pipeline.map(Box::new)).is_ok());
+            } else {
+                hooks.discard_entered.store(true, Ordering::Release);
+                while hooks.hold_discard.load(Ordering::Acquire) { std::thread::yield_now(); }
+                drop(pipeline);
+            }
+        }
+        unsafe extern "C" fn reclaim(context: *mut c_void, token: usize) {
+            let hooks = unsafe { &*context.cast::<Hooks>() };
+            hooks.reclaimed.fetch_add(1, Ordering::SeqCst);
+            drop(unsafe { Arc::from_raw(token as *const Pending) });
         }
         let releases = Arc::new(AtomicUsize::new(0));
-        // SAFETY: the fake vtable is valid for IUnknown release, the only
-        // operation the test performs on either interface.
-        let pso = unsafe { ID3D12PipelineState::from_raw(fake(&releases)) };
-        let root = unsafe { ID3D12RootSignature::from_raw(fake(&releases)) };
+        fn fake_pipeline(releases: &Arc<AtomicUsize>) -> super::super::host::HostPipeline {
+            // Only IUnknown::Release is invoked on these test doubles.
+            let pso = unsafe { ID3D12PipelineState::from_raw(fake(releases)) };
+            let root = unsafe { ID3D12RootSignature::from_raw(fake(releases)) };
+            super::super::host::HostPipeline {
+                compute: false, mesh: false, pso, root, stages: Vec::new(),
+                slots: 0, inputs: Vec::new(), rects: false, name: String::new(),
+                state: String::new(), samples: 1, sample_mask: u32::MAX,
+                quad_stage: false, card_name: std::sync::OnceLock::new(),
+            }
+        }
         let pending = Arc::new(Pending::new(Vec::new(), None));
-        let pipeline = super::super::host::HostPipeline {
-            compute: false, mesh: false, pso, root, stages: Vec::new(),
-            slots: 0, inputs: Vec::new(), rects: false, name: String::new(),
-            state: String::new(), samples: 1, sample_mask: u32::MAX,
-            quad_stage: false, card_name: std::sync::OnceLock::new(),
-        };
-        assert!(pending.made.set(Some(pipeline)).is_ok());
+        assert!(pending.made.set(Some(Box::new(fake_pipeline(&releases)))).is_ok());
         let weak = Arc::downgrade(&pending);
-        let hooks = Hooks { allow: AtomicBool::new(false), started: AtomicBool::new(false), completed: AtomicUsize::new(0) };
-        let pool = unsafe { larp_pso_pool_create(std::ptr::from_ref(&hooks).cast_mut().cast(), process, 1) };
+        let ring_pending = Arc::new(Pending::new(Vec::new(), None));
+        assert!(ring_pending.made.set(None).is_ok());
+        let ring_weak = Arc::downgrade(&ring_pending);
+        let node = pending.zig_test_node.0.get().cast::<c_void>();
+        let ring_node = ring_pending.zig_test_node.0.get().cast::<c_void>();
+        assert!(unsafe { larp_pso_node_size() } <= std::mem::size_of::<ZigPsoTestNode>());
+        assert!(unsafe { larp_pso_node_align() } <= std::mem::align_of::<ZigPsoTestNode>());
+        // The allocation is now stable inside Arc and is unpublished.
+        unsafe { larp_pso_node_init(node); larp_pso_node_init(ring_node); }
+        let hooks = Hooks::new();
+        let pool = unsafe { larp_pso_pool_create_v3(std::ptr::from_ref(&hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
         assert!(!pool.is_null());
         let guard = Pool { raw: pool, hooks: &hooks };
         let submit = |epoch: usize| {
@@ -1670,16 +1738,235 @@ mod tests {
             assert!(Instant::now() < limit, "prototype worker did not start");
             std::thread::yield_now();
         }
-        for epoch in 1..=4096 { assert_eq!(submit(epoch), 1); }
-        assert_eq!(submit(4097), 3);
+        // Put an independently owned, real Pending into the FIFO ring, then
+        // bump its embedded node while the only worker is still blocked.
+        let ring_raw = Arc::into_raw(Arc::clone(&ring_pending)) as usize;
+        let mut ring_generation = 0;
+        let ring_status = unsafe { larp_pso_pool_submit_node(pool, ring_node, ring_raw, 1, &mut ring_generation) };
+        if ring_status != 1 && ring_status != 2 { drop(unsafe { Arc::from_raw(ring_raw as *const Pending) }); }
+        assert_eq!(ring_status, 1);
+        assert_eq!(unsafe { larp_pso_pool_bump_node(pool, ring_node, ring_generation) }, 1);
+        for epoch in 2..=4096 { assert_eq!(submit(epoch), 1); }
+        let raw = Arc::into_raw(Arc::clone(&pending)) as usize;
+        let mut generation = 0;
+        let status = unsafe { larp_pso_pool_submit_node(pool, node, raw, 4097, &mut generation) };
+        if status != 1 && status != 2 { drop(unsafe { Arc::from_raw(raw as *const Pending) }); }
+        assert_eq!(status, 2, "full requested ring must spill into Pending node");
+        assert_eq!(unsafe { larp_pso_pool_bump_node(pool, node, generation) }, 1);
+        assert_eq!(unsafe { larp_pso_pool_bump_node(pool, node, generation) }, 2);
         drop(submit);
-        drop(pending);
-        assert!(weak.upgrade().is_some());
+        hooks.allow.store(true, Ordering::Release);
+        // Each caller retains its own Arc while waiting; the scheduler's
+        // ownership may be reclaimed immediately after the callback finishes.
+        assert_eq!(unsafe { larp_pso_node_wait(node, generation, 10_000_000_000) }, 1);
+        assert_eq!(unsafe { larp_pso_node_wait(ring_node, ring_generation, 10_000_000_000) }, 2);
         assert_eq!(releases.load(Ordering::SeqCst), 0);
         drop(guard);
-        assert_eq!(hooks.completed.load(Ordering::SeqCst), 4097);
+        drop(pending);
+        drop(ring_pending);
+        assert_eq!(hooks.completed.load(Ordering::SeqCst), 4098);
+        assert_eq!(hooks.borrowed.load(Ordering::SeqCst), 2);
+        assert_eq!(hooks.reclaimed.load(Ordering::SeqCst), 2);
+        // The overflow bump was published last; the one-worker pool must
+        // observe it before the earlier ring bump, both ahead of FIFO work.
+        assert_eq!(hooks.first_borrowed.load(Ordering::SeqCst), raw);
+        assert_eq!(hooks.second_borrowed.load(Ordering::SeqCst), ring_raw);
         assert!(weak.upgrade().is_none());
+        assert!(ring_weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 2);
+
+        // A real Pending begins as warm work; a request made while its worker
+        // callback is blocked must promote the in-flight generation.
+        let warm = Arc::new(Pending::new(Vec::new(), None));
+        assert!(warm.made.set(None).is_ok());
+        let warm_weak = Arc::downgrade(&warm);
+        let warm_node = warm.zig_test_node.0.get().cast::<c_void>();
+        unsafe { larp_pso_node_init(warm_node) };
+        let warm_hooks = Hooks::new();
+        let warm_pool = unsafe { larp_pso_pool_create_v3(std::ptr::from_ref(&warm_hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
+        assert!(!warm_pool.is_null());
+        let warm_guard = Pool { raw: warm_pool, hooks: &warm_hooks };
+        let warm_raw = Arc::into_raw(Arc::clone(&warm)) as usize;
+        let mut warm_generation = 0;
+        let status = unsafe { larp_pso_pool_submit_warm_node(warm_pool, warm_node, warm_raw, 0, &mut warm_generation) };
+        if status != 1 { drop(unsafe { Arc::from_raw(warm_raw as *const Pending) }); }
+        assert_eq!(status, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !warm_hooks.started.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "warm callback did not start");
+            std::thread::yield_now();
+        }
+        assert!(warm_hooks.warm_started.load(Ordering::Relaxed));
+        assert_eq!(unsafe { larp_pso_pool_request_warm_node(warm_pool, warm_node, warm_generation) }, 2);
+        warm_hooks.allow.store(true, Ordering::Release);
+        assert_eq!(unsafe { larp_pso_node_wait(warm_node, warm_generation, 10_000_000_000) }, 2);
+        drop(warm_guard);
+        assert_eq!(warm_hooks.borrowed.load(Ordering::SeqCst), 1);
+        assert_eq!(warm_hooks.reclaimed.load(Ordering::SeqCst), 1);
+        drop(warm);
+        assert!(warm_weak.upgrade().is_none());
+
+        // Hold discard finalization while a distinct Pending is requested.
+        // The first node stays live and cannot be reused during retirement.
+        let discarded = Arc::new(Pending::new(Vec::new(), None));
+        let discarded_weak = Arc::downgrade(&discarded);
+        let discarded_node = discarded.zig_test_node.0.get().cast::<c_void>();
+        unsafe { larp_pso_node_init(discarded_node) };
+        let discard_hooks = Hooks::new();
+        *discard_hooks.staged.lock().unwrap() = Some(fake_pipeline(&releases));
+        discard_hooks.staged_owner.store(Arc::as_ptr(&discarded) as usize, Ordering::Release);
+        discard_hooks.allow.store(true, Ordering::Release);
+        discard_hooks.hold_discard.store(true, Ordering::Release);
+        let discard_pool = unsafe { larp_pso_pool_create_v3(std::ptr::from_ref(&discard_hooks).cast_mut().cast(), process, finalize, reclaim, 2) };
+        assert!(!discard_pool.is_null());
+        let discard_guard = Pool { raw: discard_pool, hooks: &discard_hooks };
+        let discarded_raw = Arc::into_raw(Arc::clone(&discarded)) as usize;
+        let mut discarded_generation = 0;
+        let status = unsafe { larp_pso_pool_submit_warm_node(discard_pool, discarded_node, discarded_raw, 0, &mut discarded_generation) };
+        if status != 1 { drop(unsafe { Arc::from_raw(discarded_raw as *const Pending) }); }
+        assert_eq!(status, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !discard_hooks.discard_entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "discard finalizer did not start");
+            std::thread::yield_now();
+        }
+        assert_eq!(unsafe { larp_pso_node_wait(discarded_node, discarded_generation, 10_000_000) }, 3);
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
+        let fresh = Arc::new(Pending::new(Vec::new(), None));
+        assert!(fresh.made.set(None).is_ok());
+        let fresh_node = fresh.zig_test_node.0.get().cast::<c_void>();
+        unsafe { larp_pso_node_init(fresh_node) };
+        let fresh_raw = Arc::into_raw(Arc::clone(&fresh)) as usize;
+        let mut fresh_generation = 0;
+        let status = unsafe { larp_pso_pool_submit_node(discard_pool, fresh_node, fresh_raw, 0, &mut fresh_generation) };
+        if status != 1 && status != 2 { drop(unsafe { Arc::from_raw(fresh_raw as *const Pending) }); }
+        assert!(status == 1 || status == 2);
+        assert_eq!(unsafe { larp_pso_node_wait(fresh_node, fresh_generation, 10_000_000_000) }, 2);
+        discard_hooks.hold_discard.store(false, Ordering::Release);
+        drop(discard_guard);
+        assert_eq!(releases.load(Ordering::SeqCst), 4);
+        drop(discarded);
+        drop(fresh);
+        assert!(discarded_weak.upgrade().is_none());
+
+        // Exercise the newer managed ABI with the same real Pending across a
+        // discarded warmup and a requested retry. This is still a feature-gated
+        // ownership test, not the production scheduler path.
+        struct ManagedHooks {
+            releases: Arc<AtomicUsize>,
+            in_dispose: AtomicBool,
+            allow_dispose: AtomicBool,
+            reclaimed: AtomicUsize,
+        }
+        struct ManagedGuard<'a> { pool: *mut c_void, hooks: &'a ManagedHooks }
+        impl Drop for ManagedGuard<'_> {
+            fn drop(&mut self) {
+                self.hooks.allow_dispose.store(true, Ordering::Release);
+                unsafe { larp_pso_managed_destroy(self.pool) };
+            }
+        }
+        unsafe extern "C" fn managed_compile(context: *mut c_void, _: usize, _: u64, requested: u8, out: *mut usize) -> u8 {
+            let h = unsafe { &*context.cast::<ManagedHooks>() };
+            let result = Box::new(fake_pipeline(&h.releases));
+            unsafe { *out = Box::into_raw(result) as usize; }
+            if requested == 0 { 2 } else { 1 }
+        }
+        unsafe extern "C" fn managed_dispose(context: *mut c_void, result: usize) {
+            let h = unsafe { &*context.cast::<ManagedHooks>() };
+            h.in_dispose.store(true, Ordering::Release);
+            while !h.allow_dispose.load(Ordering::Acquire) { std::thread::yield_now(); }
+            drop(unsafe { Box::from_raw(result as *mut super::super::host::HostPipeline) });
+        }
+        unsafe extern "C" fn managed_reclaim(context: *mut c_void, token: usize) {
+            let h = unsafe { &*context.cast::<ManagedHooks>() };
+            drop(unsafe { Arc::from_raw(token as *const Pending) });
+            h.reclaimed.fetch_add(1, Ordering::Release);
+        }
+        let same = Arc::new(Pending::new(Vec::new(), None));
+        let same_weak = Arc::downgrade(&same);
+        let task = same.zig_test_node.0.get().cast::<c_void>();
+        assert!(unsafe { larp_pso_managed_task_size() } <= std::mem::size_of::<ZigPsoTestNode>());
+        assert!(unsafe { larp_pso_managed_task_align() } <= std::mem::align_of::<ZigPsoTestNode>());
+        unsafe { larp_pso_managed_task_init(task) };
+        let managed_hooks = ManagedHooks {
+            releases: Arc::new(AtomicUsize::new(0)), in_dispose: AtomicBool::new(false),
+            allow_dispose: AtomicBool::new(false), reclaimed: AtomicUsize::new(0),
+        };
+        let managed_pool = unsafe { larp_pso_managed_create(std::ptr::from_ref(&managed_hooks).cast_mut().cast(), managed_compile, managed_dispose, managed_reclaim, 2) };
+        assert!(!managed_pool.is_null());
+        let managed_guard = ManagedGuard { pool: managed_pool, hooks: &managed_hooks };
+        let warm_raw = Arc::into_raw(Arc::clone(&same)) as usize;
+        let status = unsafe { larp_pso_managed_warm(managed_pool, task, warm_raw) };
+        if status != 1 { drop(unsafe { Arc::from_raw(warm_raw as *const Pending) }); }
+        assert_eq!(status, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !managed_hooks.in_dispose.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "managed warm discard did not begin");
+            std::thread::yield_now();
+        }
+        let mut handle = 0;
+        assert_eq!(unsafe { larp_pso_managed_wait(managed_pool, task, 1_000_000_000, &mut handle) }, 3);
+        assert_eq!(managed_hooks.releases.load(Ordering::SeqCst), 0);
+        let request_raw = Arc::into_raw(Arc::clone(&same)) as usize;
+        assert_eq!(request_raw, warm_raw);
+        let status = unsafe { larp_pso_managed_request(managed_pool, task, request_raw) };
+        if status != 1 { drop(unsafe { Arc::from_raw(request_raw as *const Pending) }); }
+        assert_eq!(status, 1);
+        assert_eq!(unsafe { larp_pso_managed_wait(managed_pool, task, 10_000_000_000, &mut handle) }, 1);
+        assert_ne!(handle, 0);
+        assert_eq!(managed_hooks.releases.load(Ordering::SeqCst), 0);
+        managed_hooks.allow_dispose.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while managed_hooks.reclaimed.load(Ordering::Acquire) != 2 {
+            assert!(Instant::now() < deadline, "managed tokens were not reclaimed");
+            std::thread::yield_now();
+        }
+        assert_eq!(managed_hooks.releases.load(Ordering::SeqCst), 2);
+        let retained = unsafe { larp_pso_managed_take_result(managed_pool, task) };
+        assert_eq!(retained, handle);
+        drop(unsafe { Box::from_raw(retained as *mut super::super::host::HostPipeline) });
+        assert_eq!(managed_hooks.releases.load(Ordering::SeqCst), 4);
+        drop(managed_guard);
+        drop(same);
+        assert!(same_weak.upgrade().is_none());
+
+        // The real Pending write-once slot owns the published test COM
+        // objects before the managed ABI reports Ready.
+        let published = Arc::new(Pending::new(Vec::new(), None));
+        let published_weak = Arc::downgrade(&published);
+        let published_task = published.zig_test_node.0.get().cast::<c_void>();
+        unsafe { larp_pso_managed_task_init(published_task) };
+        let published_hooks = ManagedHooks {
+            releases: Arc::new(AtomicUsize::new(0)), in_dispose: AtomicBool::new(false),
+            allow_dispose: AtomicBool::new(true), reclaimed: AtomicUsize::new(0),
+        };
+        let published_pool = unsafe { larp_pso_managed_create_published(std::ptr::from_ref(&published_hooks).cast_mut().cast(), managed_compile, Pending::zig_dispose, managed_reclaim, Pending::zig_publish, 1) };
+        assert!(!published_pool.is_null());
+        let published_guard = ManagedGuard { pool: published_pool, hooks: &published_hooks };
+        let published_raw = Arc::into_raw(Arc::clone(&published)) as usize;
+        let status = unsafe { larp_pso_managed_request(published_pool, published_task, published_raw) };
+        if status != 1 { drop(unsafe { Arc::from_raw(published_raw as *const Pending) }); }
+        assert_eq!(status, 1);
+        let mut published_handle = usize::MAX;
+        assert_eq!(unsafe { larp_pso_managed_wait(published_pool, published_task, 10_000_000_000, &mut published_handle) }, 1);
+        assert_eq!(published_handle, 0, "the Pending slot owns the result");
+        assert!(matches!(published.made.get(), Some(Some(_))));
+        assert_eq!(published_hooks.releases.load(Ordering::SeqCst), 0);
+        drop(published_guard);
+        assert_eq!(published_hooks.reclaimed.load(Ordering::Acquire), 1);
+        drop(published);
+        assert!(published_weak.upgrade().is_none());
+        assert_eq!(published_hooks.releases.load(Ordering::SeqCst), 2);
+
+        // Exercise the actual precompile batch adapter without a GPU. Empty
+        // shader lists are refused by HostPipeline::new and must publish the
+        // failure to each real Pending before the batch returns.
+        let batch: Vec<_> = (0..5).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        let batch_progress = AtomicUsize::new(0);
+        precompile_managed(&batch, 2, &batch_progress).expect("managed pool creation").expect("managed batch");
+        assert_eq!(batch_progress.load(Ordering::Relaxed), batch.len());
+        assert!(batch.iter().all(|p| matches!(p.made.get(), Some(None))));
+        assert!(batch.iter().all(|p| Arc::strong_count(p) == 1));
     }
 
     #[test]
