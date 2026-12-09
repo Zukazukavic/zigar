@@ -1688,16 +1688,15 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        let going = self.going.iter().fold(0u64, |total, g| total.saturating_add(g.2));
+        if crate::cardmem::cache_trim_shortfall(f, 0, 0, 0) == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let mut shortfall = crate::cardmem::cache_trim_shortfall(f, heaps, taken, going);
+        while shortfall != 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            shortfall = shortfall.saturating_sub(bytes);
         }
     }
 

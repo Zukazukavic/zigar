@@ -65,6 +65,13 @@ unsafe extern "C" {
     fn larp_vram_streaming_update(budget: *const VramBudget, state: *mut VramStreaming, elapsed_ns: u64) -> f32;
     fn larp_vram_limits(budget: *const VramBudget, out: *mut VramLimits);
     fn larp_vram_existing_reserve(budget: u64) -> u64;
+    fn larp_vram_cache_trim_shortfall(used: u64, reserve: u64, target: u64, heaps: u64, taken: u64, going: u64) -> u64;
+}
+
+/// Cache-release planning only; this does not authorize pageable eviction.
+pub(crate) fn cache_trim_shortfall(f: Figures, heaps: u64, taken: u64, going: u64) -> u64 {
+    // SAFETY: scalar C ABI parameters and result match the Zig implementation.
+    unsafe { larp_vram_cache_trim_shortfall(f.used, f.reserve(), f.target(), heaps, taken, going) }
 }
 
 /// What may be done with a pool's memory when the use nears the target
@@ -432,7 +439,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, Look, SPARES_ROOM, SPARES_TIGHT, VramBudget, VramStreaming, larp_vram_can_grow, larp_vram_streaming_update, spare_blocks};
+    use super::{Figures, Look, SPARES_ROOM, SPARES_TIGHT, VramBudget, VramStreaming, cache_trim_shortfall, larp_vram_cache_trim_shortfall, larp_vram_can_grow, larp_vram_streaming_update, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
@@ -460,6 +467,20 @@ mod tests {
         let scale = unsafe { larp_vram_streaming_update(&big, &mut state, 250_000_000) };
         assert_eq!(scale, 1.0);
         assert_eq!(state.bias, 0.0);
+    }
+
+    #[test]
+    fn zig_cache_trim_abi_tracks_profiles_free_space_and_overflow() {
+        for capacity in [8 * GB, 16 * GB] {
+            let f = Figures { capacity, budget: capacity, system: capacity, used: capacity };
+            let demand = u128::from(f.used) + u128::from(f.reserve()) - u128::from(f.target());
+            let free = GB / 2;
+            let pending = GB / 4;
+            assert_eq!(cache_trim_shortfall(f, GB, GB - free, pending), (demand - u128::from(free + pending)) as u64);
+            assert_eq!(cache_trim_shortfall(f, 4 * GB, 0, 0), 0);
+        }
+        // The scalar ABI also accepts adversarial counters without wrapping.
+        assert_eq!(unsafe { larp_vram_cache_trim_shortfall(u64::MAX, u64::MAX, u64::MAX, 0, 0, 1) }, u64::MAX - 1);
     }
 
     #[test]

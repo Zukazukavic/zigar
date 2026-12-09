@@ -105,6 +105,17 @@ pub fn existingReserve(budget: u64) u64 {
     return std.math.clamp(budget / 16, 256 * mib, gib);
 }
 
+/// Bytes the existing texture-cache trim must release to reach its reserve
+/// target, after accounting for free heap space and releases still pending.
+/// This plans cache drops only; it never approves D3D12 Evict.
+pub fn cacheTrimShortfall(used: u64, reserve: u64, target: u64, heaps: u64, taken: u64, going: u64) u64 {
+    // Widen before addition so even adversarial accounting cannot wrap or
+    // understate demand when used + reserve exceeds u64.
+    const demand = (@as(u128, used) + reserve) -| target;
+    const available = @as(u128, heaps -| taken) + going;
+    return @intCast(@min(demand -| available, std.math.maxInt(u64)));
+}
+
 /// Existing heap-growth gate: allocations may only consume the measured
 /// target's remaining headroom. Subtraction avoids integer overflow.
 pub fn canGrow(target: u64, used: u64, grown: u64, bytes: u64) bool {
@@ -165,6 +176,9 @@ export fn larp_vram_streaming_update(b: *const Budget, state: *StreamingState, e
 export fn larp_vram_existing_reserve(budget: u64) callconv(.C) u64 {
     return existingReserve(budget);
 }
+export fn larp_vram_cache_trim_shortfall(used: u64, reserve: u64, target: u64, heaps: u64, taken: u64, going: u64) callconv(.C) u64 {
+    return cacheTrimShortfall(used, reserve, target, heaps, taken, going);
+}
 export fn larp_vram_can_place(budget: u64, used: u64, reserved: u64, bytes: u64) callconv(.C) u8 {
     return @intFromBool(canPlace(budget, used, reserved, bytes));
 }
@@ -180,6 +194,16 @@ export fn larp_vram_pressure(l: *const Limits, used: u64, previous: u8) callconv
 /// SIZE_MAX means no candidate; indices are valid only for the supplied view.
 export fn larp_vram_oldest(view: *const CandidateView, done: *const Completed) callconv(.C) usize {
     return oldest(view.*, done.*) orelse std.math.maxInt(usize);
+}
+
+test "cache trim shortfall accounts for free and pending without overflow" {
+    try std.testing.expectEqual(@as(u64, 0), cacheTrimShortfall(700, 100, 800, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 150), cacheTrimShortfall(900, 100, 800, 100, 80, 30));
+    try std.testing.expectEqual(@as(u64, 0), cacheTrimShortfall(900, 100, 800, 400, 0, 0));
+    try std.testing.expectEqual(@as(u64, 200), cacheTrimShortfall(900, 100, 800, 10, 20, 0));
+    const max = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(u64, max), cacheTrimShortfall(max, max, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, max - 1), cacheTrimShortfall(max, max, max, 0, 0, 1));
 }
 
 test "8 GiB and 16 GiB policy follows live budget and margin" {

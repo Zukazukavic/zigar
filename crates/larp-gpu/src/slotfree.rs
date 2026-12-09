@@ -46,13 +46,18 @@
 //! in a slot whose hold stands, and one clock, this module's, ends both.
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
-//! from an empty list, untested by its callers. More than [`LIMIT`] slots
-//! waiting is taken as a fault of this module's: the oldest are pushed
-//! early, their holds ended first all the same, counted and said once.
+//! from an empty list, untested by its callers. The waiting queue grows past
+//! [`LIMIT`] rather than recycling an unready slot. Sustained exhaustion can
+//! still empty the title's pool; it needs separate backpressure. The frame
+//! assumption above does not cover cached lists submitted again later.
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
+
+#[cfg(test)]
+#[path = "slotfree_tests.rs"]
+mod tests;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -62,8 +67,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 /// is taken (module comment).
 const FRAMES: u64 = 3;
 
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
-/// some 2,800 a frame.
+/// Diagnostic warning threshold, not a cap: an unready slot must not be
+/// handed back merely because the waiting queue is large.
 const LIMIT: usize = 65_536;
 
 struct Waiting {
@@ -83,18 +88,17 @@ static PUSH: AtomicUsize = AtomicUsize::new(0);
 
 const DEFERRED: usize = 0;
 const PUSHED: usize = 1;
-const EARLY: usize = 2;
-const WAITED_FRAMES: usize = 3;
+const WAITED_FRAMES: usize = 2;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
 /// texture's), of buffer views (the draws' pass over the buffer views picked
 /// by index, `crate::draw`, looks at a freed one again and makes it null).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-const NULLED_WAITING: usize = 4;
-const COUNTS: usize = 6;
+const NULLED_WAITING: usize = 3;
+const COUNTS: usize = 5;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
-static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_SAID: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics: the slots in [`QUEUE`], by their record's address, for
 /// [`nulled`].
 #[cfg(feature = "diagnostics")]
@@ -130,12 +134,42 @@ pub fn defer(slot: u64) {
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let frame = crate::frame::current();
-    {
+    let queued = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(Waiting { slot, frame, stamp: 0 });
         MOST.fetch_max(q.len() as u64, Relaxed);
+        q.len()
+    };
+    if queued > LIMIT && OVERFLOW_SAID.swap(1, Relaxed) == 0 {
+        tracing::warn!("freed view slots: over {LIMIT} waiting; retaining unready slots, title pool exhaustion is possible");
     }
     send();
+}
+
+// The queue length never grants permission to reuse a slot. This policy
+// retains the existing frame/submission assumptions; reusable lists need
+// additional lifetime tracking before retirement can be called fully safe.
+fn collect_ready(q: &mut VecDeque<Waiting>, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64) {
+    for w in q.iter_mut() {
+        if w.stamp != 0 {
+            continue;
+        }
+        if frame.saturating_sub(w.frame) < FRAMES {
+            break;
+        }
+        w.stamp = started.max(1);
+    }
+    let mut ready = Vec::new();
+    let mut waited = 0u64;
+    while let Some(w) = q.front() {
+        if w.stamp == 0 || finished < w.stamp {
+            break;
+        }
+        waited = waited.saturating_add(frame.saturating_sub(w.frame));
+        ready.push(w.slot);
+        q.pop_front();
+    }
+    (ready, waited)
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
@@ -149,43 +183,11 @@ pub(crate) fn send() {
     }
     let frame = crate::frame::current();
     let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    {
+    let (ready, waited) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
-            return;
-        }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
-    }
-    if early > 0 {
-        FRAME[EARLY].fetch_add(early, Relaxed);
-        if EARLY_SAID.swap(1, Relaxed) == 0 {
-            tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
-            );
-        }
-    }
+        collect_ready(&mut q, frame, started, finished)
+    };
+    FRAME[WAITED_FRAMES].fetch_add(waited, Relaxed);
     if ready.is_empty() {
         return;
     }
@@ -260,8 +262,7 @@ static NULLED_SAID: AtomicU64 = AtomicU64::new(0);
 static NULLED_BY: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
 
 /// The periodic line (diagnostics builds): per frame, the frees held back
-/// and the slots pushed, how long they waited, those pushed early for the
-/// limit (must be 0), and the host slots made null while they waited
+/// and the slots pushed, how long they waited, and the host slots made null while they waited
 /// ([`nulled`]), then those of texture and other views by what they showed.
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
@@ -271,13 +272,12 @@ pub(crate) fn line(frames: f64) {
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
-                 on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
-                 null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
+                 on average); host slots made null while their slot was held back: of texture and other views {:.2} \
+                 (expected 0), of buffer views \
                  {:.2}; now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
-                c[EARLY] / frames,
                 c[NULLED_WAITING] / frames,
                 c[NULLED_WAITING + 1] / frames,
                 MOST.load(Relaxed),
