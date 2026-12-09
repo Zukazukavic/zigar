@@ -37,6 +37,32 @@ static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
+// Retrieve the parent heap of a texture created by this shim. The returned
+// reference belongs to the caller. This does not make a shared heap eligible
+// for residency management; the Rust caller only uses it for dedicated ones.
+extern "C" HRESULT larp_d3d12ma_texture_heap(ID3D12Resource* texture, ID3D12Heap** heap) {
+    if (!texture || !heap) return E_INVALIDARG;
+    *heap = nullptr;
+    IUnknown* unknown = nullptr;
+    UINT size = sizeof(unknown);
+    HRESULT hr = texture->GetPrivateData(PIECE, &size, &unknown);
+    if (FAILED(hr)) return hr;
+    if (!unknown) return E_FAIL;
+    if (size != sizeof(unknown)) {
+        unknown->Release();
+        return E_FAIL;
+    }
+    // PIECE is only ever written from D3D12MA::Allocation in place().
+    auto* allocation = static_cast<D3D12MA::Allocation*>(unknown);
+    ID3D12Heap* parent = allocation->GetHeap();
+    if (parent) {
+        parent->AddRef();
+        *heap = parent;
+    }
+    unknown->Release();
+    return parent ? S_OK : E_FAIL;
+}
+
 // The allocator and its pools of heaps of `block` bytes.
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
     *heaps = nullptr;

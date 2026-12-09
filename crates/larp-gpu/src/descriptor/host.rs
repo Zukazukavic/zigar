@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+#[path = "slot_release.rs"]
+mod slot_release;
+
 const MADE_STRIPES: usize = 64;
 
 #[repr(align(64))]
@@ -1384,24 +1387,19 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        let mut retired = Vec::new();
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+            // The allocator must not reissue a slot before its old hold is
+            // detached: dynamic() takes this same lock. Retire outside it.
+            let (given, old) = slot_release::detach(slots, &self.kept, self.dynamic_base as usize + at as usize);
+            retired = old;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
         drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        for old in retired {
+            crate::host::retire(old);
         }
     }
 

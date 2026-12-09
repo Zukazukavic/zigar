@@ -80,6 +80,7 @@ jobs:
           Test-Cargo @('test', '--locked', '-p', 'larp-core')
           Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--test', 'texture_copy_parity')
           Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--features', 'zig-texture')
+          Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'adaptive_streaming_tests')
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_main_')
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_frontend_')
       - name: BCPack decoder microbenchmark

@@ -67,6 +67,7 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_texture_heap(texture: *mut c_void, heap: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
@@ -176,7 +177,23 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    if how & 3 == 2 {
+        let mut heap = std::ptr::null_mut();
+        // This allocation owns its heap; shared pool blocks are excluded.
+        // SAFETY: texture is live and the out pointer belongs to this call.
+        let found = unsafe { larp_d3d12ma_texture_heap(texture.as_raw(), &mut heap) }.is_ok();
+        if found && !heap.is_null() {
+            // SAFETY: the shim returned one owned ID3D12Heap reference.
+            let heap = unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Heap::from_raw(heap) };
+            if !crate::residency::register_dedicated(&texture, heap) {
+                tracing::warn!("residency: dedicated texture registration unavailable; eviction remains disabled");
+            }
+        } else {
+            tracing::warn!("residency: dedicated texture heap unavailable; eviction remains disabled");
+        }
+    }
+    Some(texture)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

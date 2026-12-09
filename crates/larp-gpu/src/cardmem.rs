@@ -18,10 +18,10 @@
 //! card other programs share, and for a run on a large card that is to
 //! behave as a small one.
 //!
-//! **The target** is the budget less a margin ([`Figures::target`]): the
-//! system's budget moves by hundreds of MB while a title runs, and what no
-//! pool names (the runtime's and the driver's own) grows with it. The layer
-//! aims to keep the use at or under the target.
+//! **The target** is a percentage of the live budget, capped by a 600 MiB
+//! safety margin ([`Figures::target`]). This is an admission/retention target,
+//! not a guarantee: mandatory allocations and the driver's changing budget
+//! can put actual usage above it.
 //!
 //! **The classes.** A pool is of one class ([`Class`]), which says what is
 //! done with it when the use nears the target, in this order:
@@ -45,6 +45,34 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
+
+#[repr(C)]
+struct VramBudget { capacity: u64, budget: u64, used: u64 }
+#[repr(C)]
+#[derive(Default)]
+struct VramLimits { target: u64, pressure_enter: u64, pressure_exit: u64, high_capacity: u8, valid: u8 }
+#[repr(C)]
+#[derive(Default)]
+struct VramStreaming { bias: f32, pressured: u8 }
+
+// Squared-distance multiplier read by the title's streaming-band hook.
+// This changes which mip levels are streamed; it does not rewrite samplers.
+static STREAMING_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+unsafe extern "C" {
+    fn larp_vram_can_grow(target: u64, used: u64, grown: u64, bytes: u64) -> u8;
+    fn larp_vram_can_place(budget: u64, used: u64, reserved: u64, bytes: u64) -> u8;
+    fn larp_vram_streaming_update(budget: *const VramBudget, state: *mut VramStreaming, elapsed_ns: u64) -> f32;
+    fn larp_vram_limits(budget: *const VramBudget, out: *mut VramLimits);
+    fn larp_vram_existing_reserve(budget: u64) -> u64;
+    fn larp_vram_cache_trim_shortfall(used: u64, reserve: u64, target: u64, heaps: u64, taken: u64, going: u64) -> u64;
+}
+
+/// Cache-release planning only; this does not authorize pageable eviction.
+pub(crate) fn cache_trim_shortfall(f: Figures, heaps: u64, taken: u64, going: u64) -> u64 {
+    // SAFETY: scalar C ABI parameters and result match the Zig implementation.
+    unsafe { larp_vram_cache_trim_shortfall(f.used, f.reserve(), f.target(), heaps, taken, going) }
+}
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -114,29 +142,29 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// Adapter-reported dedicated bytes, or 0 when unavailable/UMA.
+    pub(crate) capacity: u64,
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// Desired headroom for cache retention, relative to the live DXGI
+    /// process budget. Unknown capacity uses the conservative profile.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let input = VramBudget { capacity: self.capacity, budget: self.budget, used: self.used };
+        let mut limits = VramLimits::default();
+        // SAFETY: both repr(C) values match the Zig ABI and live for the call.
+        unsafe { larp_vram_limits(&input, &mut limits) };
+        limits.target
     }
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between 256 MiB and 1 GiB.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        unsafe { larp_vram_existing_reserve(self.budget) }
     }
 }
-
-/// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
-/// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -148,36 +176,65 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Copy allocations admitted since this exact budget snapshot.
+    placed: u64,
+    streaming: VramStreaming,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+impl Look {
+    fn reserve_place(&mut self, bytes: u64) -> bool {
+        let Some(f) = self.figures else { return true };
+        // Both the snapshot and reservations are protected by LOOK; a reset
+        // cannot interleave between the admission test and its reservation.
+        let allowed = unsafe { larp_vram_can_place(f.budget, f.used, self.placed, bytes) != 0 };
+        if allowed { self.placed += bytes; }
+        allowed
+    }
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0, streaming: VramStreaming { bias: 0.0, pressured: 0 } });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+fn with_look<R>(f: impl FnOnce(&mut Look) -> R) -> ((Option<Figures>, u64), R) {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+    let refresh = l.at.is_none_or(|at| l.frame != frame || at.elapsed() >= HELD);
+    if refresh {
+        let now = Instant::now();
+        let elapsed_ns = l.at.map_or(0, |at| u64::try_from(now.duration_since(at).as_nanos()).unwrap_or(u64::MAX));
+        let asked = ASKED.load(Relaxed);
+        l.figures = crate::host::host().and_then(|h| {
+            let [system, used, ..] = h.video_memory()?;
+            Some(Figures {
+                budget: if asked == 0 { system } else { system.min(asked) },
+                system,
+                used,
+                capacity: h.dedicated_video_memory(),
+            })
+        });
+        if let Some(figures) = l.figures {
+            let input = VramBudget { capacity: figures.capacity, budget: figures.budget, used: figures.used };
+            // SAFETY: repr(C) values remain valid and LOOK serializes state.
+            let scale = unsafe { larp_vram_streaming_update(&input, &mut l.streaming, elapsed_ns) };
+            STREAMING_SCALE.store(scale.to_bits(), Relaxed);
+        }
+        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        l.placed = 0;
+        (l.frame, l.at) = (frame, Some(now));
+        add(LOOKS, 1);
+        if l.figures.is_some_and(|f| f.used > f.target()) { add(LOOKS_OVER, 1); }
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
-    add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
-    }
-    let (figures, heaps) = (l.figures, l.heaps);
+    let result = f(&mut l);
+    let snapshot = (l.figures, l.heaps);
     drop(l);
-    crate::texheap::keep_spares(spare_blocks(figures));
-    (figures, heaps)
+    if refresh { crate::texheap::keep_spares(spare_blocks(snapshot.0)); }
+    (snapshot, result)
+}
+
+fn look() -> (Option<Figures>, u64) {
+    with_look(|_| ()).0
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
@@ -236,6 +293,13 @@ pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
 }
 
+/// The automatic squared-distance multiplier used by the streaming hook.
+/// A value of one preserves the title's distances. Existing samplers and
+/// already-loaded texture resources are not modified.
+pub fn streaming_distance_scale() -> f32 {
+    f32::from_bits(STREAMING_SCALE.load(Relaxed))
+}
+
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
@@ -256,7 +320,9 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    // The Zig policy uses checked headroom instead of potentially overflowing
+    // the aggregate. It does not own or evict any resource.
+    unsafe { larp_vram_can_grow(f.target(), f.used, grown, bytes) != 0 }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -266,12 +332,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    with_look(|look| look.reserve_place(bytes)).1
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -300,9 +361,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -381,12 +439,159 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+    use super::{Figures, Look, SPARES_ROOM, SPARES_TIGHT, VramBudget, VramStreaming, cache_trim_shortfall, larp_vram_cache_trim_shortfall, larp_vram_can_grow, larp_vram_streaming_update, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
+    #[repr(C)]
+    struct QueueFences { graphics: u64, compute: u64, copy: u64 }
+    unsafe extern "C" {
+        fn larp_residency_id_create(evictable: u8) -> u64;
+        fn larp_residency_id_destroy(id: u64) -> u8;
+        fn larp_residency_id_add(id: u64, eligible: u8) -> u8;
+        fn larp_residency_id_remove(id: u64, done: *const QueueFences) -> u8;
+        fn larp_residency_id_lease_acquire(id: u64) -> u64;
+        fn larp_residency_id_lease_submit(lease: u64, submitted: *const QueueFences) -> u8;
+        fn larp_residency_id_lease_release(lease: u64, submitted: *const QueueFences) -> u8;
+        fn larp_residency_id_begin_evict(id: u64) -> u64;
+        fn larp_residency_id_claim_evict(id: u64, generation: u64, done: *const QueueFences) -> u8;
+        fn larp_residency_id_finish_evict(id: u64, generation: u64, success: u8) -> u8;
+        fn larp_residency_id_begin_resident(id: u64) -> u64;
+        fn larp_residency_id_finish_resident(id: u64, generation: u64, success: u8) -> u8;
+        fn larp_upload_ring_create(bytes: u64) -> *mut std::ffi::c_void;
+        fn larp_upload_ring_destroy(ring: *mut std::ffi::c_void);
+        fn larp_upload_ring_reserve(ring: *mut std::ffi::c_void, bytes: u64, offset: *mut u64) -> u64;
+        fn larp_upload_ring_release(ring: *mut std::ffi::c_void, id: u64) -> u8;
+    }
+
+    #[test]
+    fn upload_ring_exhaustion_and_stale_lease() {
+        // The production ring is one 64 MiB buffer. Exhaustion must return
+        // immediately even if the owner of the range has not submitted.
+        unsafe {
+            let ring = larp_upload_ring_create(64 << 20);
+            assert!(!ring.is_null());
+            let mut offset = u64::MAX;
+            let first = larp_upload_ring_reserve(ring, 64 << 20, &mut offset);
+            assert_ne!(first, 0);
+            assert_eq!(offset, 0);
+            assert_eq!(larp_upload_ring_reserve(ring, 1, &mut offset), 0);
+            // A new generation can be used without invalidating the old one.
+            let grown = larp_upload_ring_create(128 << 20);
+            assert!(!grown.is_null());
+            let other = larp_upload_ring_reserve(grown, 128 << 20, &mut offset);
+            assert_ne!(other, 0);
+            assert_eq!(larp_upload_ring_release(ring, first), 1);
+            let next = larp_upload_ring_reserve(ring, 512, &mut offset);
+            assert_ne!(next, 0);
+            assert_eq!(offset % 512, 0);
+            assert_ne!(next, first);
+            assert_eq!(larp_upload_ring_release(ring, first), 0);
+            assert_eq!(larp_upload_ring_release(ring, next), 1);
+            assert_eq!(larp_upload_ring_release(grown, other), 1);
+            larp_upload_ring_destroy(ring);
+            larp_upload_ring_destroy(grown);
+        }
+    }
+
+    #[test]
+    fn zig_residency_id_lease_and_queue_fences_ffi() {
+        // Model the lifecycle only: this is not a real ID3D12Pageable.
+        unsafe {
+            let zero = QueueFences { graphics: 0, compute: 0, copy: 0 };
+            let submitted = QueueFences { graphics: 4, compute: 5, copy: 6 };
+            let heap = larp_residency_id_create(1);
+            assert_ne!(heap, 0);
+            assert_eq!(larp_residency_id_add(heap, 1), 1);
+            let lease = larp_residency_id_lease_acquire(heap);
+            assert_ne!(lease, 0);
+            assert_eq!(larp_residency_id_lease_submit(lease, &QueueFences { graphics: 2, compute: 5, copy: 3 }), 1);
+            assert_eq!(larp_residency_id_lease_submit(lease, &submitted), 1);
+            let generation = larp_residency_id_begin_evict(heap);
+            assert_ne!(generation, 0);
+            assert_eq!(larp_residency_id_claim_evict(heap, generation, &submitted), 0);
+            assert_eq!(larp_residency_id_lease_release(lease, &zero), 1);
+            assert_eq!(larp_residency_id_lease_submit(lease, &submitted), 0);
+            assert_eq!(larp_residency_id_claim_evict(heap, generation, &QueueFences { graphics: 4, compute: 5, copy: 5 }), 0);
+            assert_eq!(larp_residency_id_claim_evict(heap, generation, &submitted), 1);
+            assert_eq!(larp_residency_id_finish_evict(heap, generation, 1), 1);
+            let restore = larp_residency_id_begin_resident(heap);
+            assert_ne!(restore, 0);
+            assert_eq!(larp_residency_id_finish_resident(heap, restore, 1), 1);
+            assert_eq!(larp_residency_id_remove(heap, &submitted), 1);
+            assert_eq!(larp_residency_id_destroy(heap), 1);
+            assert_eq!(larp_residency_id_lease_acquire(heap), 0);
+        }
+    }
+
+    #[test]
+    fn zig_growth_admission_handles_boundaries_and_overflow() {
+        unsafe {
+            assert_eq!(larp_vram_can_grow(100, 80, 10, 10), 1);
+            assert_eq!(larp_vram_can_grow(100, 80, 10, 11), 0);
+            assert_eq!(larp_vram_can_grow(100, 101, 0, 0), 0);
+            assert_eq!(larp_vram_can_grow(u64::MAX, u64::MAX - 2, 1, u64::MAX), 0);
+        }
+    }
+
     fn figures(budget: u64, used: u64) -> Option<Figures> {
-        Some(Figures { budget, system: budget, used })
+        Some(Figures { budget, system: budget, used, capacity: budget })
+    }
+
+    #[test]
+    fn zig_streaming_abi_ramps_for_pressure_and_restores_high_capacity() {
+        let mut state = VramStreaming::default();
+        let small = VramBudget { capacity: 8 * GB, budget: 8 * GB, used: 7 * GB };
+        let scale = unsafe { larp_vram_streaming_update(&small, &mut state, 250_000_000) };
+        assert!(scale > 1.0 && state.bias > 0.0 && state.bias < 0.5);
+        let big = VramBudget { capacity: 16 * GB, budget: 16 * GB, used: 15 * GB };
+        let scale = unsafe { larp_vram_streaming_update(&big, &mut state, 250_000_000) };
+        assert_eq!(scale, 1.0);
+        assert_eq!(state.bias, 0.0);
+    }
+
+    #[test]
+    fn zig_cache_trim_abi_tracks_profiles_free_space_and_overflow() {
+        for capacity in [8 * GB, 16 * GB] {
+            let f = Figures { capacity, budget: capacity, system: capacity, used: capacity };
+            let demand = u128::from(f.used) + u128::from(f.reserve()) - u128::from(f.target());
+            let free = GB / 2;
+            let pending = GB / 4;
+            assert_eq!(cache_trim_shortfall(f, GB, GB - free, pending), (demand - u128::from(free + pending)) as u64);
+            assert_eq!(cache_trim_shortfall(f, 4 * GB, 0, 0), 0);
+        }
+        // The scalar ABI also accepts adversarial counters without wrapping.
+        assert_eq!(unsafe { larp_vram_cache_trim_shortfall(u64::MAX, u64::MAX, u64::MAX, 0, 0, 1) }, u64::MAX - 1);
+    }
+
+    #[test]
+    fn concurrent_copy_reservations_do_not_oversubscribe_one_snapshot() {
+        let look = std::sync::Mutex::new(Look {
+            frame: 0, at: None, figures: figures(100, 60), heaps: 0, placed: 0, streaming: Default::default(),
+        });
+        let accepted = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                let (look, accepted) = (&look, &accepted);
+                scope.spawn(move || {
+                    if look.lock().unwrap().reserve_place(5) {
+                        accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(look.lock().unwrap().placed, 20);
+    }
+
+    #[test]
+    fn adaptive_target_uses_capacity_and_live_budget() {
+        let small = Figures { capacity: 8 * GB, budget: 8 * GB, system: 8 * GB, used: 0 };
+        let large = Figures { capacity: 16 * GB, budget: 16 * GB, system: 16 * GB, used: 0 };
+        assert_eq!(small.target(), 8 * GB / 100 * 82 + (8 * GB % 100) * 82 / 100);
+        assert_eq!(large.target(), 16 * GB / 100 * 90 + (16 * GB % 100) * 90 / 100);
+        let constrained = Figures { budget: 4 * GB, system: 4 * GB, ..large };
+        assert_eq!(constrained.target(), 4 * GB - (600 << 20));
     }
 
     #[test]

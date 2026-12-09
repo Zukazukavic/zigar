@@ -1940,19 +1940,40 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
-extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
-    // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
+/// Selects a title streaming band. Automatic pressure only affects textures
+/// already outside the nearest band; manual texture detail still applies to
+/// all of them. This controls loading, not D3D12 sampler MipLODBias.
+fn streaming_band(x: f32, thresholds: &[f32], distance_scale: f32, drop: u32) -> u32 {
+    let original = thresholds.iter().position(|&t| t > x).unwrap_or(thresholds.len());
+    let selected = if original > 0 && distance_scale > 1.0 {
+        let adjusted = x * distance_scale;
+        thresholds.iter().position(|&t| t > adjusted).unwrap_or(thresholds.len())
     } else {
-        // SAFETY: the title's `n` thresholds, as the function it replaces
-        // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        original
     };
-    let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    3u32.saturating_sub(selected as u32).saturating_sub(drop)
+}
+
+extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    // SAFETY: the title's `n` thresholds, as the replaced function reads
+    // them. With no thresholds the title need not supply a valid pointer.
+    let thresholds = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(thresholds, n as usize) } };
+    streaming_band(d2 * scale, thresholds, larp_hle::cardmem::streaming_distance_scale(), larp_hle::cardmem::texture_drop())
+}
+
+#[cfg(test)]
+mod adaptive_streaming_tests {
+    use super::streaming_band;
+
+    #[test]
+    fn nearest_is_unchanged_far_is_coarser_and_manual_detail_still_applies() {
+        let thresholds = [4.0, 16.0, 64.0];
+        assert_eq!(streaming_band(3.0, &thresholds, 8.0, 0), 3);
+        assert_eq!(streaming_band(5.0, &thresholds, 1.0, 0), 2);
+        assert_eq!(streaming_band(5.0, &thresholds, 4.0, 0), 1);
+        assert_eq!(streaming_band(5.0, &thresholds, 4.0, 1), 0);
+        assert_eq!(streaming_band(0.0, &[], 8.0, 0), 3);
+    }
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
