@@ -49,12 +49,7 @@ pub fn pressure(l: Limits, used: u64, previous: bool) bool {
     return if (previous) used > l.pressure_exit else used > l.pressure_enter;
 }
 
-/// Production compatibility limits during migration: keep the existing
-/// cache-retention and safety margins until the adaptive residency lifecycle
-/// is wired to real pageable owners and their fences.
-pub fn existingTarget(budget: u64) u64 {
-    return budget -| @max(budget / 16, 256 * mib);
-}
+/// Free heap reserve retained from the existing cache allocator.
 pub fn existingReserve(budget: u64) u64 {
     return std.math.clamp(budget / 16, 256 * mib, gib);
 }
@@ -106,9 +101,6 @@ pub fn oldest(view: CandidateView, completed: Completed) ?usize {
     return best;
 }
 
-export fn larp_vram_existing_target(budget: u64) callconv(.C) u64 {
-    return existingTarget(budget);
-}
 export fn larp_vram_existing_reserve(budget: u64) callconv(.C) u64 {
     return existingReserve(budget);
 }
@@ -176,10 +168,7 @@ test "growth admission is bounded and overflow safe" {
     try std.testing.expect(!canGrow(std.math.maxInt(u64), std.math.maxInt(u64) - 2, 1, std.math.maxInt(u64)));
 }
 
-test "production compatibility budget limits" {
-    try std.testing.expectEqual(@as(u64, 0), existingTarget(0));
-    try std.testing.expectEqual(@as(u64, 4 * gib - 256 * mib), existingTarget(4 * gib));
-    try std.testing.expectEqual(@as(u64, 15 * gib), existingTarget(16 * gib));
+test "free heap reserve stays bounded" {
     try std.testing.expectEqual(@as(u64, 256 * mib), existingReserve(2 * gib));
     try std.testing.expectEqual(@as(u64, gib), existingReserve(32 * gib));
 }

@@ -18,10 +18,10 @@
 //! card other programs share, and for a run on a large card that is to
 //! behave as a small one.
 //!
-//! **The target** is the budget less a margin ([`Figures::target`]): the
-//! system's budget moves by hundreds of MB while a title runs, and what no
-//! pool names (the runtime's and the driver's own) grows with it. The layer
-//! aims to keep the use at or under the target.
+//! **The target** is a percentage of the live budget, capped by a 600 MiB
+//! safety margin ([`Figures::target`]). This is an admission/retention target,
+//! not a guarantee: mandatory allocations and the driver's changing budget
+//! can put actual usage above it.
 //!
 //! **The classes.** A pool is of one class ([`Class`]), which says what is
 //! done with it when the use nears the target, in this order:
@@ -46,9 +46,15 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+#[repr(C)]
+struct VramBudget { capacity: u64, budget: u64, used: u64 }
+#[repr(C)]
+#[derive(Default)]
+struct VramLimits { target: u64, pressure_enter: u64, pressure_exit: u64, high_capacity: u8, valid: u8 }
+
 unsafe extern "C" {
     fn larp_vram_can_grow(target: u64, used: u64, grown: u64, bytes: u64) -> u8;
-    fn larp_vram_existing_target(budget: u64) -> u64;
+    fn larp_vram_limits(budget: *const VramBudget, out: *mut VramLimits);
     fn larp_vram_existing_reserve(budget: u64) -> u64;
 }
 
@@ -120,13 +126,19 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// Adapter-reported dedicated bytes, or 0 when unavailable/UMA.
+    pub(crate) capacity: u64,
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least 256 MiB.
+    /// Desired headroom for cache retention, relative to the live DXGI
+    /// process budget. Unknown capacity uses the conservative profile.
     pub(crate) fn target(&self) -> u64 {
-        unsafe { larp_vram_existing_target(self.budget) }
+        let input = VramBudget { capacity: self.capacity, budget: self.budget, used: self.used };
+        let mut limits = VramLimits::default();
+        // SAFETY: both repr(C) values match the Zig ABI and live for the call.
+        unsafe { larp_vram_limits(&input, &mut limits) };
+        limits.target
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -162,10 +174,14 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = crate::host::host().and_then(|h| {
+        let [system, used, ..] = h.video_memory()?;
+        Some(Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+            capacity: h.dedicated_video_memory(),
+        })
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -398,7 +414,17 @@ mod tests {
     }
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
-        Some(Figures { budget, system: budget, used })
+        Some(Figures { budget, system: budget, used, capacity: budget })
+    }
+
+    #[test]
+    fn adaptive_target_uses_capacity_and_live_budget() {
+        let small = Figures { capacity: 8 * GB, budget: 8 * GB, system: 8 * GB, used: 0 };
+        let large = Figures { capacity: 16 * GB, budget: 16 * GB, system: 16 * GB, used: 0 };
+        assert_eq!(small.target(), 8 * GB / 100 * 82 + (8 * GB % 100) * 82 / 100);
+        assert_eq!(large.target(), 16 * GB / 100 * 90 + (16 * GB % 100) * 90 / 100);
+        let constrained = Figures { budget: 4 * GB, system: 4 * GB, ..large };
+        assert_eq!(constrained.target(), 4 * GB - (600 << 20));
     }
 
     #[test]

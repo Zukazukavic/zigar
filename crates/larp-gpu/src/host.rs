@@ -13237,6 +13237,13 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
+    /// Adapter-reported dedicated local memory, distinct from the process's
+    /// dynamically changing DXGI budget. Zero means unavailable or UMA.
+    pub(crate) fn dedicated_video_memory(&self) -> u64 {
+        self.adapter.as_ref().and_then(|adapter| unsafe { adapter.GetDesc1().ok() })
+            .map_or(0, |desc| desc.DedicatedVideoMemory as u64)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
