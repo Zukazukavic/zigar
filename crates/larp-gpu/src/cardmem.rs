@@ -458,6 +458,40 @@ mod tests {
         fn larp_residency_id_finish_evict(id: u64, generation: u64, success: u8) -> u8;
         fn larp_residency_id_begin_resident(id: u64) -> u64;
         fn larp_residency_id_finish_resident(id: u64, generation: u64, success: u8) -> u8;
+        fn larp_upload_ring_create(bytes: u64) -> *mut std::ffi::c_void;
+        fn larp_upload_ring_destroy(ring: *mut std::ffi::c_void);
+        fn larp_upload_ring_reserve(ring: *mut std::ffi::c_void, bytes: u64, offset: *mut u64) -> u64;
+        fn larp_upload_ring_release(ring: *mut std::ffi::c_void, id: u64) -> u8;
+    }
+
+    #[test]
+    fn upload_ring_exhaustion_and_stale_lease() {
+        // The production ring is one 64 MiB buffer. Exhaustion must return
+        // immediately even if the owner of the range has not submitted.
+        unsafe {
+            let ring = larp_upload_ring_create(64 << 20);
+            assert!(!ring.is_null());
+            let mut offset = u64::MAX;
+            let first = larp_upload_ring_reserve(ring, 64 << 20, &mut offset);
+            assert_ne!(first, 0);
+            assert_eq!(offset, 0);
+            assert_eq!(larp_upload_ring_reserve(ring, 1, &mut offset), 0);
+            // A new generation can be used without invalidating the old one.
+            let grown = larp_upload_ring_create(128 << 20);
+            assert!(!grown.is_null());
+            let other = larp_upload_ring_reserve(grown, 128 << 20, &mut offset);
+            assert_ne!(other, 0);
+            assert_eq!(larp_upload_ring_release(ring, first), 1);
+            let next = larp_upload_ring_reserve(ring, 512, &mut offset);
+            assert_ne!(next, 0);
+            assert_eq!(offset % 512, 0);
+            assert_ne!(next, first);
+            assert_eq!(larp_upload_ring_release(ring, first), 0);
+            assert_eq!(larp_upload_ring_release(ring, next), 1);
+            assert_eq!(larp_upload_ring_release(grown, other), 1);
+            larp_upload_ring_destroy(ring);
+            larp_upload_ring_destroy(grown);
+        }
     }
 
     #[test]

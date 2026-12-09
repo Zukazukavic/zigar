@@ -3,6 +3,7 @@
 //! Until every access path is tracked, these functions must not be used to
 //! authorize a real D3D12 eviction.
 const gate = @import("vram_heap.zig");
+comptime { _ = @import("upload_ring.zig"); }
 
 // Process-wide registry; zero is invalid. Exhaustion fails closed. These IDs
 // do not themselves own the D3D12 pageable and are not yet used by larp-gpu.

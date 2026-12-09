@@ -27,6 +27,57 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+const UPLOAD_RING_BYTES: u64 = 64 << 20;
+
+fn upload_fences_reached(targets: [u64; 3], done: [u64; 3], unsignalled_copy: bool) -> bool {
+    !unsignalled_copy && done.iter().zip(targets).all(|(&value, target)| value != u64::MAX && value >= target)
+}
+
+#[cfg(test)]
+#[test]
+fn upload_growth_requires_all_three_fences_and_no_device_removal() {
+    let target = [4, 5, 6];
+    assert!(upload_fences_reached(target, target, false));
+    assert!(!upload_fences_reached(target, [3, 5, 6], false));
+    assert!(!upload_fences_reached(target, [4, 4, 6], false));
+    assert!(!upload_fences_reached(target, [4, 5, 5], false));
+    assert!(!upload_fences_reached(target, target, true));
+    for i in 0..3 {
+        let mut removed = target;
+        removed[i] = u64::MAX;
+        assert!(!upload_fences_reached(target, removed, false));
+    }
+}
+unsafe extern "C" {
+    fn larp_upload_ring_create(bytes: u64) -> *mut std::ffi::c_void;
+    fn larp_upload_ring_destroy(ring: *mut std::ffi::c_void);
+    fn larp_upload_ring_reserve(ring: *mut std::ffi::c_void, bytes: u64, offset: *mut u64) -> u64;
+    fn larp_upload_ring_release(ring: *mut std::ffi::c_void, id: u64) -> u8;
+}
+
+/// Each generation owns its mapping and allocator. Recordings keep the old
+/// generation alive when the current buffer grows.
+struct UploadRing {
+    buffer: ID3D12Resource,
+    data: usize,
+    allocator: usize,
+    size: u64,
+}
+impl Drop for UploadRing {
+    fn drop(&mut self) {
+        // All leases own an Arc, so no allocation can outlive the allocator.
+        unsafe { larp_upload_ring_destroy(self.allocator as *mut _) };
+    }
+}
+struct UploadRingLease { ring: std::sync::Arc<UploadRing>, id: u64 }
+impl Drop for UploadRingLease {
+    fn drop(&mut self) {
+        if unsafe { larp_upload_ring_release(self.ring.allocator as *mut _, self.id) } == 0 {
+            tracing::error!("upload ring: a recording held an invalid lease");
+        }
+    }
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -119,6 +170,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Created once at device initialization on the non-GPU_UPLOAD path.
+    upload_ring: Mutex<Option<std::sync::Arc<UploadRing>>>,
+    /// Largest overflow request pending a frame boundary.
+    upload_grow_requested: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1991,7 +2046,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host device: D3D12 device made");
-        Ok(Host {
+        let host = Host {
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -2013,7 +2068,17 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
-        })
+            upload_ring: Mutex::new(None),
+            upload_grow_requested: std::sync::atomic::AtomicU64::new(0),
+        };
+        if !crate::hostcaps::of(&host.device).upload_heaps {
+            let ring = host.make_upload_ring(UPLOAD_RING_BYTES);
+            if ring.is_none() {
+                tracing::warn!("upload ring: preallocation failed; using per-copy upload buffers");
+            }
+            *host.upload_ring.lock().unwrap_or_else(|e| e.into_inner()) = ring;
+        }
+        Ok(host)
     }
 }
 
@@ -11101,15 +11166,29 @@ impl HostList {
         self.deferred().ends_at_write
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
-    pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    /// Mapped bytes, their buffer and the 512-byte-aligned offset, retained
+    /// until this recording is reset or discarded after its submissions.
+    /// If the fixed ring has no room, allocate a per-copy overflow buffer;
+    /// never wait for an unsubmitted recording's nonexistent fence.
+    pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        let ring = host.upload_ring.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(ring) = ring {
+            let mut offset = 0;
+            // SAFETY: offset is writable, and the Arc keeps the ring live.
+            let id = unsafe { larp_upload_ring_reserve(ring.allocator as *mut _, size, &mut offset) };
+            if id != 0 {
+                // SAFETY: Zig only returns a range within the mapped buffer.
+                let data = unsafe { (ring.data as *mut u8).add(offset as usize) };
+                let buffer = ring.buffer.clone();
+                self.deferred().held.push(Box::new(UploadRingLease { ring, id }));
+                return Some((buffer, offset, data));
+            }
+            let _ = host.upload_grow_requested.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(size)));
+        }
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
-        name(&buffer, || format!("list upload {size:#x}"));
+        name(&buffer, || format!("list upload overflow {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
-        Some((buffer, data))
+        Some((buffer, 0, data))
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -12474,6 +12553,46 @@ impl Host {
                 tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
                 None
             }
+        }
+    }
+
+    fn make_upload_ring(&self, size: u64) -> Option<std::sync::Arc<UploadRing>> {
+        let (buffer, data) = self.upload_buffer(Pool::Upload, size)?;
+        // SAFETY: creates independent allocation metadata for this buffer.
+        let allocator = unsafe { larp_upload_ring_create(size) };
+        if allocator.is_null() { return None; }
+        name(&buffer, || format!("list upload ring {size:#x}"));
+        Some(std::sync::Arc::new(UploadRing { buffer, data: data as usize, allocator: allocator as usize, size }))
+    }
+
+    /// At a frame boundary, grow only after all three queue fences have
+    /// reached their last signalled values. Unsignalled copy work and device
+    /// removal defer growth. This is nonblocking: future frames retry.
+    /// Old generations stay alive through list leases, including unsubmitted
+    /// and reusable recordings, independently of this fence snapshot.
+    pub(crate) fn grow_upload_ring(&self) {
+        if self.upload_grow_requested.load(Ordering::Acquire) == 0 { return; }
+        let Ok(submitted) = self.submitted.try_lock() else { return };
+        let unsignalled = COPIES_UNSIGNALLED.load(Ordering::Acquire);
+        let targets = [submitted[0], submitted[1], self.copy_sent.load(Ordering::Acquire)];
+        // SAFETY: these are live device fences. UINT64_MAX indicates removal.
+        let done = unsafe { [self.fences[0].GetCompletedValue(), self.fences[1].GetCompletedValue(), self.copy_fence.GetCompletedValue()] };
+        if !upload_fences_reached(targets, done, unsignalled) { return; }
+        drop(submitted);
+        let mut ring = self.upload_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(current) = ring.as_ref() else { return };
+        let overflow = self.upload_grow_requested.swap(0, Ordering::AcqRel);
+        if overflow == 0 { return; }
+        let requested = current.size.saturating_add(overflow).max(current.size.saturating_mul(2));
+        let Some(size) = requested.checked_add((64 << 10) - 1).map(|n| n & !((64 << 10) - 1)) else {
+            let _ = self.upload_grow_requested.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(overflow)));
+            return;
+        };
+        if let Some(next) = self.make_upload_ring(size) {
+            *ring = Some(next);
+        } else {
+            let _ = self.upload_grow_requested.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(overflow)));
+            tracing::warn!(size, "upload ring: growth failed; retaining old ring and retrying later");
         }
     }
 

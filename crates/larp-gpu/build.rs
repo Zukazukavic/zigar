@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../src/vram_manager.zig");
     println!("cargo:rerun-if-changed=../../src/vram_heap.zig");
     println!("cargo:rerun-if-changed=../../src/vram_heap_abi.zig");
+    println!("cargo:rerun-if-changed=../../src/upload_ring.zig");
     println!("cargo:rerun-if-env-changed=ZIG");
     if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows" | "linux")) || std::env::var_os("CARGO_FEATURE_ZIG_PSO_PROTOTYPE").is_some() {
         let target = std::env::var("TARGET").expect("Cargo TARGET");
