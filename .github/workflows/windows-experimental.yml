@@ -39,7 +39,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Write-Host $allOutput
           if ($allStatus -ne 0) {
-            $filtered = (($allOutput -split "`n") | Where-Object { $_ -match 'FAILED|failures:|test result:|error:|panicked|^test ' } | Select-Object -First 40) -join "`n"
+            $filtered = (($allOutput -split "`n") | Where-Object { $_ -match 'FAILED|failures:|test result:|error:|panicked' } | Select-Object -First 40) -join "`n"
             $detail = $filtered.Substring(0, [Math]::Min(3000, $filtered.Length)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
             Write-Output "::error::$detail"
             throw 'larp-gpu tests failed'
