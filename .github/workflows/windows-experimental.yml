@@ -58,8 +58,8 @@ jobs:
       - name: PSO queue contract tests
         shell: pwsh
         run: |
-          cargo test --locked -p larp-gpu pipeline::make::tests
-          if ($LASTEXITCODE -ne 0) { throw 'PSO queue contract tests failed' }
+          cargo test --locked -p larp-gpu
+          if ($LASTEXITCODE -ne 0) { throw 'larp-gpu tests failed' }
           $ErrorActionPreference = 'Continue'
           $output = (& cargo test --locked -p larp-gpu --features zig-pso-prototype pipeline::make::tests::zig_pso_ffi_real_pending 2>&1 | Out-String)
           $status = $LASTEXITCODE

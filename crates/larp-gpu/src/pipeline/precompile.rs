@@ -124,18 +124,19 @@ pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, first: impl FnOn
                 format!("  compiled {}, from cache {}", m - made0, l - loaded0 + p - passed0)
             })
         });
-        let workers: Vec<_> = (0..jobs)
-            .map(|_| {
-                s.spawn(|| {
-                    while let Some(p) = todo.get(next.fetch_add(1, Relaxed)) {
-                        p.make();
-                    }
-                })
-            })
-            .collect();
-        workers.into_iter().for_each(|w| drop(w.join()));
+        let outcome = match super::make::precompile_managed(&todo, jobs, &next) {
+            Some(result) => result,
+            None => {
+                for p in &todo {
+                    p.make();
+                    next.fetch_add(1, Relaxed);
+                }
+                Ok(())
+            }
+        };
         finished.store(true, Relaxed);
-    });
+        outcome
+    })?;
     super::blobs::flush();
     let [made, loaded, passed] = counts();
     if let Err(e) = std::fs::write(dir.join(STAMP), stamp) {

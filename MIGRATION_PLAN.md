@@ -619,3 +619,124 @@ Elixir не является нативным C ABI компонентом в т
   записи результата. Пул + embedded slot + расширяемый резерв не гарантируют
   zero-loss при ошибке выделения памяти; failure и владение требуют отдельной
   явной политики. Пул DispatchNode и retry пока не реализованы.
+- [~] Локальный эксперимент `DualOverflow.admitShared` связывает отдельные
+  intrusive descriptors с одним TaskState; тест повторно запрашивает тот же
+  lifecycle при заблокированном старом finalize и удержанном hazard, затем
+  проверяет раздельный retirement. Это только внутренний Zig API для normal
+  overflow, не полноценная очередь и не production: нет пула 8192, ring,
+  C ABI/Arc интеграции, COM-публикации или обработанного PoolFull. Generation
+  lifecycle в этом эксперименте отличается от generation связи; их нельзя
+  смешивать при bump, callback и ожидании. Требуется отдельная проверка
+  lifetime, отказа spawn и всех конкурентных путей до включения в runtime.
+- [~] `Pending::compile_staged` выделяет создание HostPipeline и результат
+  warm-blob shortcut из старого `make`; старый Rust scheduler продолжает
+  управлять публикацией и синхронизацией. Это только рефакторинг production,
+  не подключение Zig и не проверка Rust/Windows. Два дескриптора не дают
+  ограниченного времени освобождения: поток с hazard может быть остановлен
+  на неопределённое время. Для intrusive wait-list ещё нужны отдельная
+  membership, собственное владение токеном, безопасный retirement, wakeup и
+  обработка гонки между release слота и регистрацией ожидающего Pending.
+- [~] Экспериментальный `admitSharedPair` пытается оба отдельных слота и
+  возвращает `slots_unavailable` без передачи token, если оба заняты. Это
+  может означать выполняющийся callback, а не только retirement; вызывающий
+  обязан сериализовать постановку одной generation. Существующий Zig-тест
+  проверяет оба слота и отказ при их занятости, но путь идёт только через
+  normal overflow. Rust retry queue, C ABI и production пока не подключены.
+  Reclaim и регистрация retry должны использовать общий протокол, чтобы
+  освобождение до регистрации не потеряло пробуждение; сам буфер также
+  должен иметь определённую политику при ошибке выделения памяти.
+- [~] В локальном эксперименте shared TaskState + два слота можно поставить
+  requested в FIFO ring или в normal overflow при его заполнении; проверены
+  обе ветви. Production ABI, retry и `make.rs` не переключены. Важно: текущий
+  normal overflow является Treiber stack, поэтому множество обычных overflow
+  записей выдаётся LIFO, а не FIFO. Это нарушает требование FIFO requested и
+  должно быть исправлено до интеграции; прохождение теста одной spill-записи
+  не доказывает порядок при saturation. Windows CI не запускался.
+  Дополнительно, последующая запись снова в ring может обогнать ранее
+  попавшую в overflow; одной замены stack на FIFO недостаточно для общего
+  порядка между контурами.
+- [~] Busy-проверка intrusive slot теперь выполняется до расходования u48
+  generation; при реальном исчерпании резервация возвращается в исходное
+  состояние. Локально пройдены 37 Zig tests, включая 100 busy-повторов у
+  границы u48; Windows cross-compile прошёл. Production/Windows CI не проверены.
+- [ ] Предложенные `overflow_head != null` и reverse без общего протокола
+  не обеспечивают глобальный FIFO: после detach head пуст, хотя старые
+  элементы остаются в локальной пачке; другой worker может выбрать новый ring
+  прежде этих элементов. Вариант с count должен учитывать detached/unclaimed
+  элементы и сериализовать переходы admission/drain; инверсия обязана
+  сохранять hazard-safe lifetime при параллельных чтениях. Требуются также
+  проверка относительного порядка нескольких producers/consumers и bump.
+  Ни FIFO, ни RETRY_PENDING, ни Rust retry не реализованы для production.
+- [~] По новой политике добавлен локальный `SerializedDispatchQueue`: mutex
+  защищает intrusive FIFO normal, очереди bump/warm/retry и физический
+  повторный bump; `take` возвращает узел до callback. Тесты проверяют FIFO
+  по порядку линейризации при 4 producer / 4 consumer и порядок re-bump.
+  Прошли 39 Zig tests Debug/ReleaseFast и Windows cross-compilation. Это ещё
+  отдельный эксперимент: текущий WorkerPool и C ABI используют старые ring/
+  hazard-контуры, а Rust retry, futex wake, Arc/COM и production не связаны
+  с этой очередью. Наличие mutex не гарантирует 20 нс, отсутствия системных
+  вызовов или прогресса при остановленном владельце; производительность не
+  измерялась. Старый Rust scheduler и CI не изменены.
+- [~] Экспериментальный SerializedPool с C ABI теперь использует отдельную
+  serialized queue и `Condition`: вставка и проверка shutdown происходят под
+  одним mutex, при shutdown принятые задачи дренируются, callbacks вне lock.
+  Zig тест проверяет пробуждение, enqueue во время заблокированного compile,
+  bump, drain и единичный release. 40 Zig tests и Windows cross-compile прошли.
+  Это ещё не production: C ABI не связывает TaskState/двухфазный HostPipeline,
+  Retry/Arc и запуск Windows worker с параметрами старого scheduler; тест не
+  является Rust/COM integration. Windows CI этого набора не запускался.
+- [~] Добавлен экспериментальный managed serialized pool/C ABI: состояние и
+  opaque staged result защищены тем же mutex, Condition будит ожидающих;
+  compile и dispose выполняются вне lock. Тесты проверяют повторный request
+  того же task при задержанном dispose и повторный compile после warm blob
+  shortcut при позднем запросе. Локально 42 Zig tests и Windows cross-compile.
+  Production `make.rs` ещё не подключён: lifetime/cleanup result handle,
+  перенос `Arc<Pending>`, COM test doubles, совместимость приоритетов и
+  диагностики, shutdown/ошибки и Windows Rust CI требуют проверки. Старый
+  scheduler остаётся активным; ABI пока экспериментальный.
+- [~] В существующий feature-gated Rust FFI test добавлен проход нового
+  managed ABI с одним реальным Arc<Pending>: warm discard блокируется в
+  dispose, тот же Pending запрашивается повторно, затем результаты двух COM
+  test doubles освобождаются через Box/Release и оба Arc-токена возвращаются.
+  Это ещё не production-путь. Локальный `cargo test --offline` не запущен до
+  компиляции: в sandbox нет кэша `thiserror`; установленный Rust 1.92 nightly
+  не соответствует зафиксированному 1.98.1. Новый Windows CI не запускался.
+  Удаление старого scheduler, привязка `compile_staged` и интеграция ownership
+  в `ready`/`wait`/`precompile` остаются открытыми.
+- [~] Windows workflow изменён на полный `cargo test --locked -p larp-gpu`
+  вместо фильтра `pipeline::make::tests`; отдельный feature-gated FFI тест
+  остаётся с проверкой фактического запуска. Изменение пока не прогонялось
+  в Actions. Production остаётся на Rust: простая передача `Option::take`
+  не сохраняет lifetime ссылок из `ready`, а offline precompile отдельно
+  запускает `jobs` scoped workers и прямой `Pending::make`. Managed ABI пока
+  также смешивает отказ при остановке и исчерпании в одном статусе; все эти
+  пути требуют замены и проверки до удаления исходной реализации.
+- [~] Экспериментальный managed ABI получил вариант write-once publish:
+  callback под mutex переносит готовый Box в `Pending.made` до Ready; при
+  отказе публикации Zig сохраняет владение и освобождает результат вне lock.
+  `Pending.made` теперь содержит `Option<Box<HostPipeline>>`, чтобы вернуть
+  непринятый Box без повторной аллокации и сохранить стабильную ссылку.
+  В Rust FFI тест добавлена проверка публикации настоящего `Pending` и COM
+  doubles. Callback `zig_compile` использует `compile_staged`, но ни он,
+  ни managed ABI пока не включены в production, precompile не переключён.
+  Rust/Windows CI для этих правок не выполнялся; статус и cleanup при ошибках,
+  worker stack/priority и полная интеграция остаются открытыми.
+- [~] В `precompile` добавлен feature-gated путь `zig-pso-prototype`: для
+  новых Pending batch создаёт managed pool до min(jobs, 32) workers, передаёт
+  Arc-токены и ожидает reclaim каждого принятого задания до flush/stamp.
+  Если создание пула не удалось, выполняется синхронный fallback; отказ постановки
+  возвращает ошибку и stamp не записывается. Это ещё не production по
+  умолчанию: `ready`/`wait` и старые Rust очереди не заменены. Rust-компиляция,
+  Windows CI и поведение на настоящем COM-драйвере для этой правки не проверены.
+- [~] Расширен существующий Rust FFI тест: вызывает настоящий
+  `precompile_managed` на batch реальных `Arc<Pending>` без GPU, проверяет
+  отказ пустых shader lists, завершение batch и возврат Arc-токенов. Тест
+  не запускался: Windows CI запускается только после полного переключения.
+  Production `ready`/`wait`/`bump` и Rust worker queue ещё не заменены.
+
+- [~] Единый production switch на serialized managed ABI: `ready` и ожидание
+  используют общий пул, старые Rust очередь и workers удалены; precompile
+  использует отдельный batch-пул с ограничением `jobs` и ждёт callbacks до
+  flush/stamp. `WAITING` резервируется до передачи Arc-токена и снимается
+  после reclaim либо при отказе передачи. Это изменение ещё требует полного
+  Windows CI и проверки PR; работоспособность игры на GPU не подтверждена.

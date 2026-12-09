@@ -1836,8 +1836,27 @@ pub fn DualOverflow(comptime consumers: usize) type {
             token: usize = 0,
             work_epoch: usize = 0,
             task: TaskState = .{},
+            // Optional shared lifecycle belongs to the token's independently
+            // owned object; it must outlive every link, claim and callback.
+            shared_task: ?*TaskState = null,
+            task_epoch: usize = 0,
+            fn taskRef(self: *Node) *TaskState { return self.shared_task orelse &self.task; }
         };
         pub const Admit = union(enum) { accepted: u64, busy, exhausted, invalid };
+        pub const PairAdmit = union(enum) {
+            accepted: struct { slot: u1, generation: u64 },
+            // This includes active callbacks as well as hazard retirement; it
+            // does not assert that either slot has reached a hazard scan.
+            slots_unavailable,
+            exhausted,
+            invalid,
+        };
+        pub const PairQueueAdmit = union(enum) {
+            accepted: struct { slot: u1, generation: u64, ring: bool },
+            slots_unavailable,
+            exhausted,
+            invalid,
+        };
         pub const QueueAdmit = union(enum) { ring: u64, overflow: u64, warm_full, busy, exhausted, invalid };
         pub const Bump = enum { accepted, already_bumped, unavailable };
         pub const CompileResult = enum { failed, retained, discardable };
@@ -1860,22 +1879,47 @@ pub fn DualOverflow(comptime consumers: usize) type {
         /// On accepted, transfers exactly one token. All other results leave
         /// ownership with the caller. The node stays at a stable address.
         fn prepare(self: *Self, node: *Node, token: usize, work_epoch: usize, warm: bool) Admit {
+            return self.prepareTask(node, token, work_epoch, warm, null, 0);
+        }
+        // For a shared task, the caller must reserve the task epoch before
+        // admission and retain its owner through retirement. On rejection it
+        // retains the token AND must arrange retry/rollback of the reservation.
+        fn prepareTask(self: *Self, node: *Node, token: usize, work_epoch: usize, warm: bool, shared: ?*TaskState, task_epoch: usize) Admit {
             if (token == 0) return .invalid;
-            const gen = self.nextGeneration() orelse return .exhausted;
+            if (shared) |task| {
+                const current = task.state.load(.acquire);
+                if (TaskState.epochOf(current) != task_epoch) return .invalid;
+                const tag = TaskState.tagOf(current);
+                if (if (warm) tag != .warm_queued and tag != .requested else tag != .requested) return .invalid;
+            }
             var old = node.state.load(.seq_cst);
             while (true) {
                 if (old & (link_mask | preparing) != 0) return .busy;
-                const reserved = (gen << gen_shift) | link_unit | preparing;
+                // Reserve the slot before consuming a generation. Busy retry
+                // probes must not exhaust the pool's finite u48 counter.
+                // Clearing linked also prevents an old bump from claiming the
+                // reservation while it is being initialized.
+                const reserved = (old & ~@as(u64, 0xffff)) | link_unit | preparing;
                 if (node.state.cmpxchgStrong(old, reserved, .seq_cst, .seq_cst)) |actual| {
                     old = actual;
                 } else break;
             }
+            const gen = self.nextGeneration() orelse {
+                // No other publisher can touch the reserved slot. Rejection
+                // leaves its prior state and token ownership unchanged.
+                node.state.store(old, .seq_cst);
+                return .exhausted;
+            };
             node.token = token;
             node.work_epoch = work_epoch;
-            // A generation is unique within this pool and never wraps.
-            // Only the winner of the link reservation initializes the task.
-            node.task.state.store(TaskState.pack(@intCast(gen), if (warm) .warm_queued else .requested), .release);
-            node.task.notify();
+            node.shared_task = shared;
+            node.task_epoch = if (shared == null) @intCast(gen) else task_epoch;
+            // Legacy nodes own their task. A shared task was reserved by the
+            // caller and must never be reset by descriptor reuse.
+            if (shared == null) {
+                node.task.state.store(TaskState.pack(@intCast(gen), if (warm) .warm_queued else .requested), .release);
+                node.task.notify();
+            }
             node.state.store((gen << gen_shift) | link_unit | linked, .seq_cst);
             return .{ .accepted = gen };
         }
@@ -1886,6 +1930,58 @@ pub fn DualOverflow(comptime consumers: usize) type {
                 if (!self.normal.push(&node.normal, .{ .token = @intFromPtr(node), .epoch = gen })) unreachable;
             }
             return result;
+        }
+        /// Experimental shared-lifecycle admission on the normal overflow
+        /// contour. This does not provide the production allocator or C ABI.
+        pub fn admitShared(self: *Self, node: *Node, token: usize, work_epoch: usize, task: *TaskState, task_epoch: usize, warm: bool) Admit {
+            const result = self.prepareTask(node, token, work_epoch, warm, task, task_epoch);
+            if (result == .accepted) {
+                const gen = result.accepted;
+                if (!self.normal.push(&node.normal, .{ .token = @intFromPtr(node), .epoch = gen })) unreachable;
+            }
+            return result;
+        }
+        /// Experimental two-slot admission. The caller serializes admission
+        /// for each shared task epoch, and independently retains the task and
+        /// both embedded slots until the last retire callback has finished.
+        /// A rejection transfers neither token nor task reservation: the caller
+        /// must retain them and arrange a race-free retry. This currently uses
+        /// normal overflow only; it is not a production enqueue interface.
+        pub fn admitSharedPair(self: *Self, nodes: *[2]Node, token: usize, work_epoch: usize, task: *TaskState, task_epoch: usize, warm: bool) PairAdmit {
+            const first: u1 = @intCast(task_epoch & 1);
+            for (0..2) |attempt| {
+                const slot: u1 = first ^ @as(u1, @intCast(attempt));
+                switch (self.admitShared(&nodes[slot], token, work_epoch, task, task_epoch, warm)) {
+                    .accepted => |gen| return .{ .accepted = .{ .slot = slot, .generation = gen } },
+                    .busy => {},
+                    .exhausted => return .exhausted,
+                    .invalid => return .invalid,
+                }
+            }
+            return .slots_unavailable;
+        }
+        /// Requested FIFO admission for a shared task. Caller must serialize
+        /// task admission and keep its owner alive until all links retire.
+        /// The ring owns one link; on saturation the same link goes to normal
+        /// overflow. Rejection retains the token and task reservation.
+        pub fn admitSharedPairToRing(self: *Self, nodes: *[2]Node, token: usize, work_epoch: usize, task: *TaskState, task_epoch: usize, ring: anytype) PairQueueAdmit {
+            const first: u1 = @intCast(task_epoch & 1);
+            for (0..2) |attempt| {
+                const slot: u1 = first ^ @as(u1, @intCast(attempt));
+                const node = &nodes[slot];
+                switch (self.prepareTask(node, token, work_epoch, false, task, task_epoch)) {
+                    .accepted => |gen| {
+                        const entry: Entry = .{ .token = @intFromPtr(node), .epoch = gen, .managed = true };
+                        if (ring.pushEntry(entry)) return .{ .accepted = .{ .slot = slot, .generation = gen, .ring = true } };
+                        if (!self.normal.push(&node.normal, .{ .token = @intFromPtr(node), .epoch = gen })) unreachable;
+                        return .{ .accepted = .{ .slot = slot, .generation = gen, .ring = false } };
+                    },
+                    .busy => {},
+                    .exhausted => return .exhausted,
+                    .invalid => return .invalid,
+                }
+            }
+            return .slots_unavailable;
         }
         pub fn admitToRing(self: *Self, node: *Node, token: usize, work_epoch: usize, ring: anytype) QueueAdmit {
             const result = self.prepare(node, token, work_epoch, false);
@@ -1950,23 +2046,24 @@ pub fn DualOverflow(comptime consumers: usize) type {
                 if (node.state.cmpxchgStrong(state, state | claimed, .seq_cst, .seq_cst)) |actual| {
                     state = actual;
                 } else {
-                    const gen: usize = @intCast(state >> gen_shift);
+                    const gen = node.task_epoch;
+                    const lifecycle = node.taskRef();
                     var requested: bool = undefined;
                     while (true) {
-                        const task = node.task.state.load(.acquire);
+                        const task = lifecycle.state.load(.acquire);
                         if (TaskState.epochOf(task) != gen) unreachable;
                         requested = switch (TaskState.tagOf(task)) {
                             .requested => true,
                             .warm_queued => false,
                             else => unreachable,
                         };
-                        if (node.task.claim(gen, requested)) break;
+                        if (lifecycle.claim(gen, requested)) break;
                     }
                     const result = process(context, node.token, node.work_epoch, @intCast(gen), requested);
-                    const disposition = node.task.beginCommit(gen, result == .discardable, result != .failed);
+                    const disposition = lifecycle.beginCommit(gen, result == .discardable, result != .failed);
                     if (disposition == .stale) unreachable;
                     finalize(context, node.token, @intCast(gen), disposition == .retain);
-                    if (disposition == .retain and !node.task.endCommit(gen, result != .failed)) unreachable;
+                    if (disposition == .retain and !lifecycle.endCommit(gen, result != .failed)) unreachable;
                     break;
                 }
             }
@@ -2056,10 +2153,16 @@ test "dual overflow generation exhausts instead of wrapping" {
     const Q = DualOverflow(1);
     var q: Q = .{};
     var node: Q.Node = .{};
+    _ = q.admit(&node, 1, 0).accepted;
     q.generations.store(std.math.maxInt(u48) - 1, .seq_cst);
-    try std.testing.expectEqual(@as(u64, std.math.maxInt(u48)), q.admit(&node, 1, 0).accepted);
+    for (0..100) |_| try std.testing.expect(q.admit(&node, 2, 0) == .busy);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u48) - 1), q.generations.load(.seq_cst));
     var other: Q.Node = .{};
-    try std.testing.expect(q.admit(&other, 2, 0) == .exhausted);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u48)), q.admit(&other, 2, 0).accepted);
+    var rejected: Q.Node = .{};
+    const before = rejected.state.load(.seq_cst);
+    try std.testing.expect(q.admit(&rejected, 3, 0) == .exhausted);
+    try std.testing.expectEqual(before, rejected.state.load(.seq_cst));
 }
 
 test "worker pool handles requested overflow and drains retirement on stop" {
@@ -2386,4 +2489,770 @@ test "generation-aware callbacks distinguish concurrent work for one token" {
     try std.testing.expectEqual(old_gen, c.old_gen.load(.acquire));
     try std.testing.expectEqual(new_gen, c.new_gen.load(.acquire));
     try std.testing.expectEqual(new_gen, c.finalized_new.load(.acquire));
+}
+
+test "separate dispatch links share task across discard and hazard retirement" {
+    const Q = DualOverflow(3);
+    const Context = struct {
+        old_finalizing: std.atomic.Value(bool) = .init(false),
+        unblock_old: std.atomic.Value(bool) = .init(false),
+        new_published: std.atomic.Value(bool) = .init(false),
+        releases: std.atomic.Value(u32) = .init(0),
+        fn process(_: *anyopaque, _: usize, _: usize, _: u64, requested: bool) Q.CompileResult {
+            return if (requested) .retained else .discardable;
+        }
+        fn finalize(ptr: *anyopaque, _: usize, _: u64, keep: bool) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            if (keep) {
+                c.new_published.store(true, .release);
+            } else {
+                c.old_finalizing.store(true, .release);
+                while (!c.unblock_old.load(.acquire)) std.atomic.spinLoopHint();
+            }
+        }
+        fn release(ptr: *anyopaque, _: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            _ = c.releases.fetchAdd(1, .seq_cst);
+        }
+        fn runOld(q: *Q, c: *@This()) void {
+            const processed = q.runNormal(1, c, process, finalize);
+            std.debug.assert(processed);
+        }
+    };
+    var q: Q = .{};
+    var ring: Ring(2) = undefined;
+    ring.init();
+    var task: TaskState = .{};
+    var nodes = [_]Q.Node{.{}} ** 2;
+    var c: Context = .{};
+    const old_epoch = task.warm().?;
+    const old_slot = q.admitSharedPair(&nodes, 1, 0, &task, old_epoch, true).accepted.slot;
+    // Simulate another consumer still observing the old intrusive link.
+    q.normal.hazards[0].store(&nodes[old_slot].normal, .seq_cst);
+    const worker = try std.Thread.spawn(.{}, Context.runOld, .{ &q, &c });
+    var joined = false;
+    defer if (!joined) {
+        c.unblock_old.store(true, .release);
+        worker.join();
+    };
+    while (!c.old_finalizing.load(.acquire)) std.atomic.spinLoopHint();
+    const request = task.request();
+    try std.testing.expectEqual(TaskState.RequestKind.enqueue, request.kind);
+    const admission = q.admitSharedPairToRing(&nodes, 1, 0, &task, request.epoch, &ring).accepted;
+    const new_slot = admission.slot;
+    try std.testing.expect(admission.ring);
+    try std.testing.expect(old_slot != new_slot);
+    // Probe before claiming the new work: rejection leaves ownership with the
+    // caller. A real caller coalesces requests rather than duplicating them.
+    try std.testing.expect(q.admitSharedPair(&nodes, 1, 0, &task, request.epoch, false) == .slots_unavailable);
+    const ring_entry = ring.popEntry().?;
+    const from_ring: *Q.Node = @ptrFromInt(ring_entry.token);
+    try std.testing.expect(from_ring == &nodes[new_slot]);
+    q.runRing(from_ring, &c, Context.process, Context.finalize, &c, Context.release);
+    try std.testing.expectEqual(TaskState.WaitResult.ready, task.waitTerminal(request.epoch, std.time.ns_per_s));
+    try std.testing.expect(c.new_published.load(.acquire));
+    c.unblock_old.store(true, .release);
+    worker.join();
+    joined = true;
+    q.collect(&c, Context.release);
+    try std.testing.expectEqual(@as(u32, 1), c.releases.load(.seq_cst));
+    try std.testing.expectEqual(TaskState.WaitResult.ready, task.waitTerminal(request.epoch, std.time.ns_per_s));
+    q.normal.hazards[0].store(null, .seq_cst);
+    q.collect(&c, Context.release);
+    try std.testing.expectEqual(@as(u32, 2), c.releases.load(.seq_cst));
+}
+
+test "shared requested admission spills when its FIFO ring is full" {
+    const Q = DualOverflow(1);
+    const Context = struct {
+        processed: usize = 0,
+        finalized: usize = 0,
+        released: usize = 0,
+        fn process(ptr: *anyopaque, token: usize, _: usize, _: u64, requested: bool) Q.CompileResult {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(token == 7 and requested);
+            c.processed += 1;
+            return .retained;
+        }
+        fn finalize(ptr: *anyopaque, _: usize, _: u64, keep: bool) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(keep);
+            c.finalized += 1;
+        }
+        fn release(ptr: *anyopaque, _: usize) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.released += 1;
+        }
+    };
+    var q: Q = .{};
+    var ring: Ring(2) = undefined;
+    ring.init();
+    try std.testing.expect(ring.push(11));
+    try std.testing.expect(ring.push(12));
+    var task: TaskState = .{};
+    var nodes = [_]Q.Node{.{}} ** 2;
+    var c: Context = .{};
+    const request = task.request();
+    try std.testing.expectEqual(TaskState.RequestKind.enqueue, request.kind);
+    const admitted = q.admitSharedPairToRing(&nodes, 7, 0, &task, request.epoch, &ring).accepted;
+    try std.testing.expect(!admitted.ring);
+    try std.testing.expectEqual(@as(?usize, 11), ring.pop());
+    try std.testing.expectEqual(@as(?usize, 12), ring.pop());
+    try std.testing.expect(q.runNormal(0, &c, Context.process, Context.finalize));
+    try std.testing.expectEqual(TaskState.WaitResult.ready, task.waitTerminal(request.epoch, std.time.ns_per_s));
+    q.collect(&c, Context.release);
+    try std.testing.expectEqual(@as(usize, 1), c.processed);
+    try std.testing.expectEqual(@as(usize, 1), c.finalized);
+    try std.testing.expectEqual(@as(usize, 1), c.released);
+}
+
+/// Experimental serialized intrusive queues. The lock protects only link and
+/// membership changes; callers execute compile/finalize after `take` returns.
+/// Nodes and their token owners must stay alive through completion. This is
+/// not yet wired to WorkerPool, its C ABI, or production Pending.
+pub const SerializedDispatchQueue = struct {
+    const Self = @This();
+    pub const Priority = enum { warm, normal, bump, retry };
+    const Phase = enum { free, warm, normal, bump, retry, running };
+    pub const Node = struct {
+        prev: ?*Node = null,
+        next: ?*Node = null,
+        phase: Phase = .free,
+        token: usize = 0,
+        generation: u64 = 0,
+        order: u64 = 0,
+    };
+    const List = struct { head: ?*Node = null, tail: ?*Node = null };
+    pub const Taken = struct { node: *Node, token: usize, generation: u64, order: u64 };
+    mutex: std.Thread.Mutex = .{},
+    available: std.Thread.Condition = .{},
+    stopping: bool = false,
+    warm: List = .{},
+    normal: List = .{},
+    bump: List = .{},
+    retry: List = .{},
+    next_order: u64 = 0,
+
+    fn list(self: *Self, phase: Phase) *List {
+        return switch (phase) {
+            .warm => &self.warm, .normal => &self.normal,
+            .bump => &self.bump, .retry => &self.retry,
+            else => unreachable,
+        };
+    }
+    fn append(l: *List, n: *Node) void {
+        n.prev = l.tail;
+        n.next = null;
+        if (l.tail) |tail| tail.next = n else l.head = n;
+        l.tail = n;
+    }
+    fn prepend(l: *List, n: *Node) void {
+        n.prev = null;
+        n.next = l.head;
+        if (l.head) |head| head.prev = n else l.tail = n;
+        l.head = n;
+    }
+    fn remove(l: *List, n: *Node) void {
+        if (n.prev) |prev| prev.next = n.next else l.head = n.next;
+        if (n.next) |next| next.prev = n.prev else l.tail = n.prev;
+        n.prev = null;
+        n.next = null;
+    }
+    /// Transfers no ownership on false. `order` cannot wrap.
+    pub fn enqueue(self: *Self, n: *Node, token: usize, generation: u64, priority: Priority) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.enqueueLocked(n, token, generation, priority);
+    }
+    fn enqueueLocked(self: *Self, n: *Node, token: usize, generation: u64, priority: Priority) bool {
+        if (token == 0 or self.stopping or n.phase != .free or self.next_order == std.math.maxInt(u64)) return false;
+        self.next_order += 1;
+        n.* = .{ .token = token, .generation = generation, .order = self.next_order, .phase = switch (priority) {
+            .warm => .warm, .normal => .normal, .bump => .bump, .retry => .retry,
+        } };
+        const l = self.list(n.phase);
+        if (priority == .bump) prepend(l, n) else append(l, n);
+        self.available.signal();
+        return true;
+    }
+    /// Physically moves a queued item to the bump head, including a repeated
+    /// bump. The caller independently protects the node's lifetime.
+    pub fn bumpNode(self: *Self, n: *Node, generation: u64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (n.generation != generation or (n.phase != .warm and n.phase != .normal and n.phase != .bump)) return false;
+        remove(self.list(n.phase), n);
+        n.phase = .bump;
+        prepend(&self.bump, n);
+        return true;
+    }
+    fn takeLocked(self: *Self) ?Taken {
+        const n = self.bump.head orelse self.normal.head orelse self.retry.head orelse self.warm.head orelse return null;
+        remove(self.list(n.phase), n);
+        n.phase = .running;
+        return .{ .node = n, .token = n.token, .generation = n.generation, .order = n.order };
+    }
+    pub fn take(self: *Self) ?Taken {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.takeLocked();
+    }
+    /// Wait and remove under the same mutex as enqueue/close. On shutdown,
+    /// already accepted nodes are drained before null is returned.
+    pub fn waitTake(self: *Self) ?Taken {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (true) {
+            if (self.takeLocked()) |item| return item;
+            if (self.stopping) return null;
+            self.available.wait(&self.mutex);
+        }
+    }
+    pub fn close(self: *Self) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.stopping = true;
+        self.available.broadcast();
+    }
+    /// May be called only after the callback completes; caller retains a
+    /// separate lifetime reference through this call and any subsequent use.
+    pub fn complete(self: *Self, n: *Node, generation: u64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (n.phase != .running or n.generation != generation) return false;
+        n.phase = .free;
+        return true;
+    }
+};
+
+test "serialized dispatch FIFO and physical repeated bump" {
+    const Q = SerializedDispatchQueue;
+    var q: Q = .{};
+    var nodes = [_]Q.Node{.{}} ** 5;
+    for (&nodes, 0..) |*n, i| try std.testing.expect(q.enqueue(n, i + 1, 1, .normal));
+    try std.testing.expect(q.bumpNode(&nodes[1], 1));
+    try std.testing.expect(q.bumpNode(&nodes[3], 1));
+    try std.testing.expect(q.bumpNode(&nodes[1], 1));
+    for ([_]usize{ 2, 4, 1, 3, 5 }) |expected| {
+        const item = q.take().?;
+        try std.testing.expectEqual(expected, item.token);
+        try std.testing.expect(q.complete(item.node, item.generation));
+    }
+    try std.testing.expect(q.take() == null);
+}
+
+test "serialized dispatch FIFO under concurrent producers and consumers" {
+    const Q = SerializedDispatchQueue;
+    const count = 1024;
+    const writers = 4;
+    const readers = 4;
+    const Test = struct {
+        q: Q = .{},
+        nodes: [count]Q.Node = [_]Q.Node{.{}} ** count,
+        by_dequeue: [count]std.atomic.Value(u64) = [_]std.atomic.Value(u64){.init(0)} ** count,
+        dequeue: std.atomic.Value(usize) = .init(0),
+        fn write(self: *@This(), writer: usize) void {
+            for (writer * (count / writers)..(writer + 1) * (count / writers)) |i| {
+                const ok = self.q.enqueue(&self.nodes[i], i + 1, 1, .normal);
+                std.debug.assert(ok);
+            }
+        }
+        fn read(self: *@This()) void {
+            while (self.dequeue.load(.acquire) < count) {
+                // Record under the queue lock so the observation order is the
+                // dequeue linearization order, not thread scheduling order.
+                self.q.mutex.lock();
+                if (self.q.takeLocked()) |item| {
+                    const index = self.dequeue.fetchAdd(1, .seq_cst);
+                    self.by_dequeue[index].store(item.order, .release);
+                    self.q.mutex.unlock();
+                    const ok = self.q.complete(item.node, item.generation);
+                    std.debug.assert(ok);
+                } else {
+                    self.q.mutex.unlock();
+                    std.atomic.spinLoopHint();
+                }
+            }
+        }
+    };
+    const t = try std.testing.allocator.create(Test);
+    defer std.testing.allocator.destroy(t);
+    t.* = .{};
+    var consumer: [readers]std.Thread = undefined;
+    var producer: [writers]std.Thread = undefined;
+    for (&consumer) |*thread| thread.* = try std.Thread.spawn(.{}, Test.read, .{t});
+    for (&producer, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, Test.write, .{ t, i });
+    for (producer) |thread| thread.join();
+    for (consumer) |thread| thread.join();
+    for (&t.by_dequeue, 0..) |*order, i| try std.testing.expectEqual(@as(u64, @intCast(i + 1)), order.load(.acquire));
+}
+
+/// Experimental serialized worker pool. Managed result publication, shared
+/// task state and retry semantics remain the caller's responsibility.
+/// A successful submit transfers one token; the worker borrows it for compile
+/// and calls release exactly once after compile and slot completion. Callbacks
+/// may not unwind. External submitters must quiesce before destroy.
+const SerializedPool = struct {
+    const Compile = *const fn (?*anyopaque, usize, u64) callconv(.C) void;
+    const Release = *const fn (?*anyopaque, usize) callconv(.C) void;
+    queue: SerializedDispatchQueue = .{},
+    user: ?*anyopaque,
+    compile: Compile,
+    release: Release,
+    threads: [32]std.Thread = undefined,
+    started: usize = 0,
+    fn run(self: *SerializedPool) void {
+        while (self.queue.waitTake()) |item| {
+            self.compile(self.user, item.token, item.generation);
+            // Capture token before clearing the slot: after release the
+            // callback may free its containing object. Never touch it again.
+            const completed = self.queue.complete(item.node, item.generation);
+            if (!completed) unreachable;
+            self.release(self.user, item.token);
+        }
+    }
+    fn stop(self: *SerializedPool) void {
+        self.queue.close();
+        for (self.threads[0..self.started]) |thread| thread.join();
+        self.started = 0;
+    }
+};
+
+export fn larp_pso_serialized_create(user: ?*anyopaque, compile: SerializedPool.Compile, release: SerializedPool.Release, workers: usize) callconv(.C) ?*SerializedPool {
+    if (workers == 0 or workers > 32) return null;
+    const pool = std.heap.page_allocator.create(SerializedPool) catch return null;
+    pool.* = .{ .user = user, .compile = compile, .release = release };
+    while (pool.started < workers) {
+        const thread = std.Thread.spawn(.{}, SerializedPool.run, .{pool}) catch {
+            pool.stop();
+            std.heap.page_allocator.destroy(pool);
+            return null;
+        };
+        pool.threads[pool.started] = thread;
+        pool.started += 1;
+    }
+    return pool;
+}
+export fn larp_pso_serialized_node_size() callconv(.C) usize { return @sizeOf(SerializedDispatchQueue.Node); }
+export fn larp_pso_serialized_node_align() callconv(.C) usize { return @alignOf(SerializedDispatchQueue.Node); }
+export fn larp_pso_serialized_node_init(node: *SerializedDispatchQueue.Node) callconv(.C) void { node.* = .{}; }
+/// priority: 0 warm, 1 normal, 2 bump, 3 retry. Accepted=1; on 0 the
+/// caller retains its token. The node must be stable and independently alive.
+export fn larp_pso_serialized_submit(pool: *SerializedPool, node: *SerializedDispatchQueue.Node, token: usize, generation: u64, priority: u8) callconv(.C) u8 {
+    const p: SerializedDispatchQueue.Priority = switch (priority) {
+        0 => .warm, 1 => .normal, 2 => .bump, 3 => .retry,
+        else => return 0,
+    };
+    return @intFromBool(pool.queue.enqueue(node, token, generation, p));
+}
+export fn larp_pso_serialized_bump(pool: *SerializedPool, node: *SerializedDispatchQueue.Node, generation: u64) callconv(.C) u8 {
+    return @intFromBool(pool.queue.bumpNode(node, generation));
+}
+export fn larp_pso_serialized_destroy(pool: *SerializedPool) callconv(.C) void {
+    pool.stop();
+    std.heap.page_allocator.destroy(pool);
+}
+
+test "serialized pool wakes, bumps, compiles outside mutex and drains on shutdown" {
+    const C = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+        count: std.atomic.Value(u32) = .init(0),
+        releases: std.atomic.Value(u32) = .init(0),
+        order: [4]usize = .{0} ** 4,
+        fn compile(user: ?*anyopaque, token: usize, _: u64) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            if (token == 1) {
+                c.entered.store(true, .release);
+                while (!c.proceed.load(.acquire)) std.atomic.spinLoopHint();
+            }
+            const index = c.count.fetchAdd(1, .seq_cst);
+            c.order[index] = token;
+        }
+        fn release(user: ?*anyopaque, _: usize) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            _ = c.releases.fetchAdd(1, .seq_cst);
+        }
+    };
+    var c: C = .{};
+    var nodes = [_]SerializedDispatchQueue.Node{.{}} ** 4;
+    const pool = larp_pso_serialized_create(&c, C.compile, C.release, 1).?;
+    var destroyed = false;
+    defer if (!destroyed) {
+        c.proceed.store(true, .release);
+        larp_pso_serialized_destroy(pool);
+    };
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_serialized_submit(pool, &nodes[0], 1, 1, 1));
+    while (!c.entered.load(.acquire)) std.atomic.spinLoopHint();
+    // These calls complete while the sole worker is inside compile, proving
+    // the queue mutex is not held by that callback.
+    for (1..4) |i| try std.testing.expectEqual(@as(u8, 1), larp_pso_serialized_submit(pool, &nodes[i], i + 1, 1, 1));
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_serialized_bump(pool, &nodes[3], 1));
+    c.proceed.store(true, .release);
+    larp_pso_serialized_destroy(pool);
+    destroyed = true;
+    try std.testing.expectEqual(@as(u32, 4), c.count.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 4), c.releases.load(.seq_cst));
+    try std.testing.expectEqualSlices(usize, &.{1, 4, 2, 3}, &c.order);
+}
+
+/// Experimental managed lifecycle for one stable owner. All fields (including
+/// result and embedded node) are protected by its pool's queue mutex. Each
+/// accepted generation retains one independent owner token through callback.
+const SerializedTask = struct {
+    const State = enum { empty, warm_queued, requested_queued, warm_compiling, requested_compiling, ready, failed, discarded };
+    node: SerializedDispatchQueue.Node = .{},
+    state: State = .empty,
+    generation: u64 = 0,
+    result: usize = 0,
+};
+const SerializedManagedPool = struct {
+    // compile returns: 0 failure, 1 retained, 2 discardable, 3 warm blob
+    // shortcut (no result). The out result is owned by this generation.
+    const Compile = *const fn (?*anyopaque, usize, u64, u8, *usize) callconv(.C) u8;
+    const Dispose = *const fn (?*anyopaque, usize) callconv(.C) void;
+    const Release = *const fn (?*anyopaque, usize) callconv(.C) void;
+    // Called under the queue mutex; must be non-blocking, must not re-enter
+    // this pool and must not unwind. Return 1 only after taking ownership of
+    // a successful result or publishing the failed result.
+    const Publish = *const fn (?*anyopaque, usize, u64, usize, u8) callconv(.C) u8;
+    queue: SerializedDispatchQueue = .{},
+    changed: std.Thread.Condition = .{},
+    user: ?*anyopaque,
+    compile: Compile,
+    dispose: Dispose,
+    release: Release,
+    publish: ?Publish = null,
+    threads: [32]std.Thread = undefined,
+    started: usize = 0,
+
+    fn submitWarm(self: *SerializedManagedPool, task: *SerializedTask, token: usize) bool {
+        const q = &self.queue;
+        q.mutex.lock();
+        defer q.mutex.unlock();
+        if (task.state != .empty or task.generation == std.math.maxInt(u64)) return false;
+        const next = task.generation + 1;
+        if (!q.enqueueLocked(&task.node, token, next, .warm)) return false;
+        task.generation = next;
+        task.state = .warm_queued;
+        return true;
+    }
+    // 1 = accepted ownership, 2 = promoted/already running (caller keeps
+    // token), 3 = ready, 4 = failed, 0 = stopped/exhausted/invalid.
+    fn request(self: *SerializedManagedPool, task: *SerializedTask, token: usize) u8 {
+        const q = &self.queue;
+        q.mutex.lock();
+        defer q.mutex.unlock();
+        if (q.stopping or token == 0) return 0;
+        switch (task.state) {
+            .empty, .discarded => {
+                if (task.generation == std.math.maxInt(u64)) return 0;
+                const next = task.generation + 1;
+                if (!q.enqueueLocked(&task.node, token, next, .normal)) return 0;
+                task.generation = next;
+                task.state = .requested_queued;
+                return 1;
+            },
+            .warm_queued => {
+                SerializedDispatchQueue.remove(&q.warm, &task.node);
+                task.node.phase = .bump;
+                SerializedDispatchQueue.prepend(&q.bump, &task.node);
+                task.state = .requested_queued;
+                q.available.signal();
+                return 2;
+            },
+            .warm_compiling => { task.state = .requested_compiling; return 2; },
+            .requested_queued, .requested_compiling => return 2,
+            .ready => return 3,
+            .failed => return 4,
+        }
+    }
+    const Wait = struct { state: SerializedTask.State, result: usize };
+    fn wait(self: *SerializedManagedPool, task: *SerializedTask, timeout_ns: u64) ?Wait {
+        var timer = std.time.Timer.start() catch return null;
+        const q = &self.queue;
+        q.mutex.lock();
+        defer q.mutex.unlock();
+        while (true) {
+            switch (task.state) {
+                .ready, .failed, .discarded => return .{ .state = task.state, .result = task.result },
+                else => {},
+            }
+            const elapsed = timer.read();
+            if (elapsed >= timeout_ns) return null;
+            self.changed.timedWait(&q.mutex, timeout_ns - elapsed) catch return null;
+        }
+    }
+    fn run(self: *SerializedManagedPool) void {
+        const q = &self.queue;
+        while (true) {
+            q.mutex.lock();
+            var item: SerializedDispatchQueue.Taken = undefined;
+            while (true) {
+                if (q.takeLocked()) |taken| { item = taken; break; }
+                if (q.stopping) { q.mutex.unlock(); return; }
+                q.available.wait(&q.mutex);
+            }
+            const task: *SerializedTask = @fieldParentPtr("node", item.node);
+            const requested = task.state == .requested_queued;
+            if (task.state != .warm_queued and !requested) unreachable;
+            task.state = if (requested) .requested_compiling else .warm_compiling;
+            q.mutex.unlock();
+            var result: usize = 0;
+            var kind = self.compile(self.user, item.token, item.generation, @intFromBool(requested), &result);
+            var retried_shortcut = requested;
+            while (true) {
+                q.mutex.lock();
+                if (task.generation != item.generation or (task.state != .warm_compiling and task.state != .requested_compiling)) unreachable;
+                // A disk shortcut is not a failed compilation: if a request
+                // won while it ran, compile again outside the lock.
+                if (kind == 3 and task.state == .requested_compiling and !retried_shortcut) {
+                    retried_shortcut = true;
+                    q.mutex.unlock();
+                    if (result != 0) self.dispose(self.user, result);
+                    result = 0;
+                    kind = self.compile(self.user, item.token, item.generation, 1, &result);
+                    continue;
+                }
+                const discard = task.state == .warm_compiling and (kind == 2 or kind == 3);
+                var success = kind == 1 or kind == 2;
+                var published = false;
+                if (!discard) {
+                    if (self.publish) |publish| {
+                        published = publish(self.user, item.token, item.generation, if (success) result else 0, @intFromBool(success)) == 1;
+                        if (!published) success = false;
+                    }
+                }
+                if (discard) {
+                    task.state = .discarded;
+                } else {
+                    task.result = if (success and !published) result else 0;
+                    task.state = if (success) .ready else .failed;
+                }
+                task.node.phase = .free;
+                self.changed.broadcast();
+                q.mutex.unlock();
+                // From here the node may already be used by a new generation.
+                // Use only saved values and the separately owned token.
+                if ((discard or !success) and result != 0) self.dispose(self.user, result);
+                self.release(self.user, item.token);
+                break;
+            }
+        }
+    }
+    fn stop(self: *SerializedManagedPool) void {
+        self.queue.close();
+        for (self.threads[0..self.started]) |thread| thread.join();
+        self.started = 0;
+    }
+};
+
+test "serialized managed task discards and retries while old result is released" {
+    const C = struct {
+        discard_started: std.atomic.Value(bool) = .init(false),
+        discard_continue: std.atomic.Value(bool) = .init(false),
+        releases: std.atomic.Value(u32) = .init(0),
+        disposed: std.atomic.Value(u32) = .init(0),
+        fn compile(_: ?*anyopaque, _: usize, generation: u64, requested: u8, result: *usize) callconv(.C) u8 {
+            result.* = @intCast(generation);
+            return if (requested == 0) 2 else 1;
+        }
+        fn dispose(user: ?*anyopaque, result: usize) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            if (result == 1) {
+                c.discard_started.store(true, .release);
+                while (!c.discard_continue.load(.acquire)) std.atomic.spinLoopHint();
+            }
+            _ = c.disposed.fetchAdd(1, .seq_cst);
+        }
+        fn release(user: ?*anyopaque, _: usize) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            _ = c.releases.fetchAdd(1, .seq_cst);
+        }
+    };
+    var c: C = .{};
+    var task: SerializedTask = .{};
+    var pool: SerializedManagedPool = .{ .user = &c, .compile = C.compile, .dispose = C.dispose, .release = C.release };
+    pool.threads[0] = try std.Thread.spawn(.{}, SerializedManagedPool.run, .{&pool});
+    pool.started = 1;
+    pool.threads[1] = std.Thread.spawn(.{}, SerializedManagedPool.run, .{&pool}) catch |err| {
+        pool.stop();
+        return err;
+    };
+    pool.started = 2;
+    var stopped = false;
+    defer if (!stopped) {
+        c.discard_continue.store(true, .release);
+        pool.stop();
+    };
+    try std.testing.expect(pool.submitWarm(&task, 1));
+    while (!c.discard_started.load(.acquire)) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(SerializedTask.State.discarded, pool.wait(&task, std.time.ns_per_s).?.state);
+    try std.testing.expectEqual(@as(u8, 1), pool.request(&task, 2));
+    const ready = pool.wait(&task, std.time.ns_per_s * 5).?;
+    try std.testing.expectEqual(SerializedTask.State.ready, ready.state);
+    try std.testing.expectEqual(@as(usize, 2), ready.result);
+    try std.testing.expectEqual(@as(u32, 0), c.disposed.load(.acquire));
+    c.discard_continue.store(true, .release);
+    pool.stop();
+    stopped = true;
+    try std.testing.expectEqual(@as(u32, 1), c.disposed.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 2), c.releases.load(.seq_cst));
+}
+
+/// Experimental managed ABI; result handles are host-owned opaque values.
+/// The caller must keep the pool and task alive while accessing them, retain
+/// its own owner while calling, and never unwind from a callback. compile
+/// returns 0 failure, 1 retained, 2 discardable, 3 skipped warm blob; on
+/// success out_result is owned by the task until taken on destruction.
+export fn larp_pso_managed_create(user: ?*anyopaque, compile: SerializedManagedPool.Compile, dispose: SerializedManagedPool.Dispose, release: SerializedManagedPool.Release, workers: usize) callconv(.C) ?*SerializedManagedPool {
+    if (workers == 0 or workers > 32) return null;
+    const pool = std.heap.page_allocator.create(SerializedManagedPool) catch return null;
+    pool.* = .{ .user = user, .compile = compile, .dispose = dispose, .release = release };
+    while (pool.started < workers) {
+        const thread = std.Thread.spawn(.{}, SerializedManagedPool.run, .{pool}) catch {
+            pool.stop();
+            std.heap.page_allocator.destroy(pool);
+            return null;
+        };
+        pool.threads[pool.started] = thread;
+        pool.started += 1;
+    }
+    return pool;
+}
+/// Variant publishing directly into host write-once storage before Ready.
+/// `publish` runs under the queue mutex; it must not block, re-enter, unwind,
+/// or release the supplied result. On success it takes that result; on
+/// rejection the pool disposes the original handle outside the mutex.
+export fn larp_pso_managed_create_published(user: ?*anyopaque, compile: SerializedManagedPool.Compile, dispose: SerializedManagedPool.Dispose, release: SerializedManagedPool.Release, publish: SerializedManagedPool.Publish, workers: usize) callconv(.C) ?*SerializedManagedPool {
+    if (workers == 0 or workers > 32) return null;
+    const pool = std.heap.page_allocator.create(SerializedManagedPool) catch return null;
+    pool.* = .{ .user = user, .compile = compile, .dispose = dispose, .release = release, .publish = publish };
+    while (pool.started < workers) {
+        const thread = std.Thread.spawn(.{}, SerializedManagedPool.run, .{pool}) catch {
+            pool.stop();
+            std.heap.page_allocator.destroy(pool);
+            return null;
+        };
+        pool.threads[pool.started] = thread;
+        pool.started += 1;
+    }
+    return pool;
+}
+/// Production variant with explicitly configured worker stack size. A zero
+/// size uses Zig's default. Callbacks have the same contract as above.
+export fn larp_pso_managed_create_configured(user: ?*anyopaque, compile: SerializedManagedPool.Compile, dispose: SerializedManagedPool.Dispose, release: SerializedManagedPool.Release, publish: SerializedManagedPool.Publish, workers: usize, stack_size: usize) callconv(.C) ?*SerializedManagedPool {
+    if (workers == 0 or workers > 32) return null;
+    const pool = std.heap.page_allocator.create(SerializedManagedPool) catch return null;
+    pool.* = .{ .user = user, .compile = compile, .dispose = dispose, .release = release, .publish = publish };
+    const config: std.Thread.SpawnConfig = if (stack_size == 0) .{} else .{ .stack_size = stack_size };
+    while (pool.started < workers) {
+        const thread = std.Thread.spawn(config, SerializedManagedPool.run, .{pool}) catch {
+            pool.stop();
+            std.heap.page_allocator.destroy(pool);
+            return null;
+        };
+        pool.threads[pool.started] = thread;
+        pool.started += 1;
+    }
+    return pool;
+}
+export fn larp_pso_managed_task_size() callconv(.C) usize { return @sizeOf(SerializedTask); }
+export fn larp_pso_managed_task_align() callconv(.C) usize { return @alignOf(SerializedTask); }
+export fn larp_pso_managed_task_init(task: *SerializedTask) callconv(.C) void { task.* = .{}; }
+/// warm success transfers one token, failure retains it.
+export fn larp_pso_managed_warm(pool: *SerializedManagedPool, task: *SerializedTask, token: usize) callconv(.C) u8 {
+    return @intFromBool(pool.submitWarm(task, token));
+}
+/// request returns 1 accepted (transfers token), 2 promoted/already requested,
+/// 3 ready, 4 failed, 0 rejected; in every case except 1 caller retains token.
+export fn larp_pso_managed_request(pool: *SerializedManagedPool, task: *SerializedTask, token: usize) callconv(.C) u8 {
+    return pool.request(task, token);
+}
+/// Returns 1 ready, 2 failed, 3 discarded, 4 timeout. Ready's result handle
+/// is borrowed: the caller must protect the task's owner for its entire use.
+export fn larp_pso_managed_wait(pool: *SerializedManagedPool, task: *SerializedTask, timeout_ns: u64, result: *usize) callconv(.C) u8 {
+    const completed = pool.wait(task, timeout_ns) orelse return 4;
+    result.* = completed.result;
+    return switch (completed.state) { .ready => 1, .failed => 2, .discarded => 3, else => unreachable };
+}
+/// Only after no worker, waiter or borrower can access this task: transfers
+/// the retained handle back to its owner, which must dispose it exactly once.
+export fn larp_pso_managed_take_result(pool: *SerializedManagedPool, task: *SerializedTask) callconv(.C) usize {
+    pool.queue.mutex.lock();
+    defer pool.queue.mutex.unlock();
+    const result = task.result;
+    task.result = 0;
+    return result;
+}
+/// Submitters/waiters must be quiescent before destroying the pool.
+export fn larp_pso_managed_destroy(pool: *SerializedManagedPool) callconv(.C) void {
+    pool.stop();
+    std.heap.page_allocator.destroy(pool);
+}
+
+/// Move a queued requested task (including an existing bump) to the front.
+/// The caller retains an independent owner during the call.
+export fn larp_pso_managed_bump(pool: *SerializedManagedPool, task: *SerializedTask) callconv(.C) u8 {
+    const q = &pool.queue;
+    q.mutex.lock();
+    defer q.mutex.unlock();
+    if (task.state != .requested_queued or (task.node.phase != .normal and task.node.phase != .bump)) return 0;
+    SerializedDispatchQueue.remove(q.list(task.node.phase), &task.node);
+    task.node.phase = .bump;
+    SerializedDispatchQueue.prepend(&q.bump, &task.node);
+    q.available.signal();
+    return 1;
+}
+
+test "managed ABI retries blob shortcut after in-flight request" {
+    const C = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+        releases: std.atomic.Value(u32) = .init(0),
+        discarded: std.atomic.Value(u32) = .init(0),
+        fn compile(user: ?*anyopaque, _: usize, _: u64, requested: u8, result: *usize) callconv(.C) u8 {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            _ = c.calls.fetchAdd(1, .seq_cst);
+            if (requested == 0) {
+                c.entered.store(true, .release);
+                while (!c.proceed.load(.acquire)) std.atomic.spinLoopHint();
+                result.* = 1;
+                return 3;
+            }
+            result.* = 2;
+            return 1;
+        }
+        fn dispose(user: ?*anyopaque, _: usize) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            _ = c.discarded.fetchAdd(1, .seq_cst);
+        }
+        fn release(user: ?*anyopaque, _: usize) callconv(.C) void {
+            const c: *@This() = @ptrCast(@alignCast(user.?));
+            _ = c.releases.fetchAdd(1, .seq_cst);
+        }
+    };
+    var c: C = .{};
+    var task: SerializedTask = .{};
+    const pool = larp_pso_managed_create(&c, C.compile, C.dispose, C.release, 1).?;
+    var destroyed = false;
+    defer if (!destroyed) {
+        c.proceed.store(true, .release);
+        larp_pso_managed_destroy(pool);
+    };
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_managed_warm(pool, &task, 1));
+    while (!c.entered.load(.acquire)) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(@as(u8, 2), larp_pso_managed_request(pool, &task, 2));
+    c.proceed.store(true, .release);
+    var result: usize = 0;
+    try std.testing.expectEqual(@as(u8, 1), larp_pso_managed_wait(pool, &task, std.time.ns_per_s * 5, &result));
+    try std.testing.expectEqual(@as(usize, 2), result);
+    pool.stop();
+    try std.testing.expectEqual(@as(usize, 2), larp_pso_managed_take_result(pool, &task));
+    larp_pso_managed_destroy(pool);
+    destroyed = true;
+    try std.testing.expectEqual(@as(u32, 2), c.calls.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), c.releases.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), c.discarded.load(.seq_cst));
 }
