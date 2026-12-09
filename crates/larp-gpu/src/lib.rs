@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod residency;
 mod barriers;
 mod byteviews;
 pub mod nvprofile;

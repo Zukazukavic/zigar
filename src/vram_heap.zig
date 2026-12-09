@@ -193,9 +193,25 @@ pub const Registry = struct {
         retired: bool = false,
         heap: Heap = Heap.init(true),
     };
+    const LeaseSlot = struct {
+        generation: u32 = 1,
+        occupied: bool = false,
+        retired: bool = false,
+        lease: Lease = .{},
+    };
+    pub const lease_capacity = 16384;
     mutex: std.Thread.Mutex = .{},
     slots: [capacity]Slot = [_]Slot{.{}} ** capacity,
+    lease_slots: [lease_capacity]LeaseSlot = [_]LeaseSlot{.{}} ** lease_capacity,
 
+    fn lookupLease(self: *Registry, id: u64) ?*LeaseSlot {
+        const index: u32 = @truncate(id);
+        const generation: u32 = @truncate(id >> 32);
+        if (index >= lease_capacity or generation == 0) return null;
+        const slot = &self.lease_slots[index];
+        if (!slot.occupied or slot.generation != generation) return null;
+        return slot;
+    }
     fn lookup(self: *Registry, id: u64) ?*Slot {
         const index: u32 = @truncate(id);
         const generation: u32 = @truncate(id >> 32);
@@ -246,6 +262,73 @@ pub const Registry = struct {
         defer self.mutex.unlock();
         const slot = self.lookup(id) orelse return 5;
         return @intFromEnum(slot.heap.pinTitleSlotStatus());
+    }
+    pub fn acquireLease(self: *Registry, heap_id: u64) ?u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const heap = self.lookup(heap_id) orelse return null;
+        for (&self.lease_slots, 0..) |*slot, index| {
+            if (slot.occupied or slot.retired) continue;
+            if (!heap.heap.acquire(&slot.lease)) return null;
+            slot.occupied = true;
+            return (@as(u64, slot.generation) << 32) | @as(u64, @intCast(index));
+        }
+        return null;
+    }
+    pub fn submitLease(self: *Registry, lease_id: u64, submitted: Fences) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookupLease(lease_id) orelse return false;
+        return slot.lease.noteSubmission(submitted);
+    }
+    pub fn releaseLease(self: *Registry, lease_id: u64, submitted: Fences) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookupLease(lease_id) orelse return false;
+        if (!slot.lease.release(submitted)) return false;
+        slot.occupied = false;
+        if (slot.generation == std.math.maxInt(u32)) {
+            slot.retired = true;
+        } else {
+            slot.generation += 1;
+        }
+        return true;
+    }
+    pub fn beginEvict(self: *Registry, id: u64) ?u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookup(id) orelse return null;
+        return slot.heap.beginEvict();
+    }
+    pub fn cancelEvict(self: *Registry, id: u64, generation: u64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookup(id) orelse return false;
+        return slot.heap.cancelEvict(generation);
+    }
+    pub fn claimEvict(self: *Registry, id: u64, generation: u64, done: Fences) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookup(id) orelse return false;
+        return slot.heap.claimEvict(generation, done);
+    }
+    pub fn finishEvict(self: *Registry, id: u64, generation: u64, success: bool) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookup(id) orelse return false;
+        return slot.heap.finishEvict(generation, success);
+    }
+    pub fn beginResident(self: *Registry, id: u64) ?u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookup(id) orelse return null;
+        return slot.heap.beginResident();
+    }
+    pub fn finishResident(self: *Registry, id: u64, generation: u64, success: bool) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const slot = self.lookup(id) orelse return false;
+        return slot.heap.finishResident(generation, success);
     }
 };
 

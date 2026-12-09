@@ -443,6 +443,53 @@ mod tests {
 
     const GB: u64 = 1 << 30;
 
+    #[repr(C)]
+    struct QueueFences { graphics: u64, compute: u64, copy: u64 }
+    unsafe extern "C" {
+        fn larp_residency_id_create(evictable: u8) -> u64;
+        fn larp_residency_id_destroy(id: u64) -> u8;
+        fn larp_residency_id_add(id: u64, eligible: u8) -> u8;
+        fn larp_residency_id_remove(id: u64, done: *const QueueFences) -> u8;
+        fn larp_residency_id_lease_acquire(id: u64) -> u64;
+        fn larp_residency_id_lease_submit(lease: u64, submitted: *const QueueFences) -> u8;
+        fn larp_residency_id_lease_release(lease: u64, submitted: *const QueueFences) -> u8;
+        fn larp_residency_id_begin_evict(id: u64) -> u64;
+        fn larp_residency_id_claim_evict(id: u64, generation: u64, done: *const QueueFences) -> u8;
+        fn larp_residency_id_finish_evict(id: u64, generation: u64, success: u8) -> u8;
+        fn larp_residency_id_begin_resident(id: u64) -> u64;
+        fn larp_residency_id_finish_resident(id: u64, generation: u64, success: u8) -> u8;
+    }
+
+    #[test]
+    fn zig_residency_id_lease_and_queue_fences_ffi() {
+        // Model the lifecycle only: this is not a real ID3D12Pageable.
+        unsafe {
+            let zero = QueueFences { graphics: 0, compute: 0, copy: 0 };
+            let submitted = QueueFences { graphics: 4, compute: 5, copy: 6 };
+            let heap = larp_residency_id_create(1);
+            assert_ne!(heap, 0);
+            assert_eq!(larp_residency_id_add(heap, 1), 1);
+            let lease = larp_residency_id_lease_acquire(heap);
+            assert_ne!(lease, 0);
+            assert_eq!(larp_residency_id_lease_submit(lease, &QueueFences { graphics: 2, compute: 5, copy: 3 }), 1);
+            assert_eq!(larp_residency_id_lease_submit(lease, &submitted), 1);
+            let generation = larp_residency_id_begin_evict(heap);
+            assert_ne!(generation, 0);
+            assert_eq!(larp_residency_id_claim_evict(heap, generation, &submitted), 0);
+            assert_eq!(larp_residency_id_lease_release(lease, &zero), 1);
+            assert_eq!(larp_residency_id_lease_submit(lease, &submitted), 0);
+            assert_eq!(larp_residency_id_claim_evict(heap, generation, &QueueFences { graphics: 4, compute: 5, copy: 5 }), 0);
+            assert_eq!(larp_residency_id_claim_evict(heap, generation, &submitted), 1);
+            assert_eq!(larp_residency_id_finish_evict(heap, generation, 1), 1);
+            let restore = larp_residency_id_begin_resident(heap);
+            assert_ne!(restore, 0);
+            assert_eq!(larp_residency_id_finish_resident(heap, restore, 1), 1);
+            assert_eq!(larp_residency_id_remove(heap, &submitted), 1);
+            assert_eq!(larp_residency_id_destroy(heap), 1);
+            assert_eq!(larp_residency_id_lease_acquire(heap), 0);
+        }
+    }
+
     #[test]
     fn zig_growth_admission_handles_boundaries_and_overflow() {
         unsafe {
