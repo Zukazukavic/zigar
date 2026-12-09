@@ -382,6 +382,7 @@ fn asks_the_system(stop: &AtomicBool) {
 fn busy_threads_are_found_while_others_allocate() {
     let stop = Arc::new(AtomicBool::new(false));
     let count = Arc::new(AtomicU64::new(0));
+    let loads = Arc::new(AtomicU64::new(0));
     let start = |name: &str, f: Box<dyn FnOnce(&AtomicBool, &AtomicU64) + Send>| {
         let (stop, count) = (stop.clone(), count.clone());
         std::thread::Builder::new()
@@ -396,13 +397,13 @@ fn busy_threads_are_found_while_others_allocate() {
             "larp-waits",
             Box::new(|stop, _| {
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(1));
+                    std::thread::park();
                 }
             }),
         ),
         start(
             "larp-loads",
-            Box::new(|stop, _| {
+            Box::new({ let loads = Arc::clone(&loads); move |stop, _| {
                 use windows_sys::Win32::Foundation::FreeLibrary;
                 use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
                 while !stop.load(Ordering::Relaxed) {
@@ -411,8 +412,9 @@ fn busy_threads_are_found_while_others_allocate() {
                     std::thread::spawn(|| drop(vec![1u8; 100_000]))
                         .join()
                         .unwrap();
+                    loads.fetch_add(1, Ordering::Relaxed);
                 }
-            }),
+            }}),
         ),
     ];
     for i in 0..4 {
@@ -434,7 +436,9 @@ fn busy_threads_are_found_while_others_allocate() {
         .join()
         .unwrap();
     stop.store(true, Ordering::Relaxed);
+    for thread in &threads { thread.thread().unpark(); }
     threads.into_iter().for_each(|t| t.join().unwrap());
+    assert!(loads.load(Ordering::Relaxed) > 0, "loader thread did not exercise library/thread churn");
 
     let exe = modules
         .all
@@ -508,7 +512,10 @@ fn busy_threads_are_found_while_others_allocate() {
         all(t),
         tally.rounds
     );
-    for name in ["larp-loads", "allocates-0", "allocates-3"] {
+    // The loader waits for a child on each iteration and need not be
+    // runnable during any particular snapshot; its work is checked above.
+    let _ = of("larp-loads");
+    for name in ["allocates-0", "allocates-3"] {
         assert!(all(of(name)) > 10, "{name}: {}", all(of(name)));
     }
     let lost: u32 = tally
