@@ -8,7 +8,7 @@ const gib: u64 = 1024 * mib;
 const margin: u64 = 600 * mib;
 
 /// Local capacity is the adapter's dedicated memory, not DXGI's process budget.
-/// A zero capacity/budget means unavailable information and returns invalid.
+/// A zero budget is invalid; missing capacity selects the conservative profile.
 pub const Budget = extern struct {
     capacity: u64,
     budget: u64,
@@ -92,6 +92,9 @@ pub const copy_pending: u8 = 16;
 /// with resource/command-list ownership before actually taking any action.
 /// The view must remain immutable for the duration of this function.
 pub fn oldest(view: CandidateView, completed: Completed) ?usize {
+    // ID3D12Fence::GetCompletedValue returns UINT64_MAX for device removal.
+    // Treating it as an advanced fence would falsely approve every resource.
+    if (completed.graphics == std.math.maxInt(u64) or completed.compute == std.math.maxInt(u64) or completed.copy == std.math.maxInt(u64)) return null;
     var best: ?usize = null;
     for (0..view.len) |i| {
         const flags = view.flags[i];
@@ -158,6 +161,9 @@ test "LRU excludes pinned, aliasing, recorded, copy and unfinished resources" {
     const view = CandidateView{ .last_touch = &touches, .bytes = &sizes, .flags = &flags, .graphics_fence = &graphics, .compute_fence = &compute, .copy_fence = &copy, .len = touches.len };
     try std.testing.expectEqual(@as(?usize, 8), oldest(view, .{ .graphics = 1, .compute = 1, .copy = 1 }));
     try std.testing.expectEqual(@as(?usize, 5), oldest(view, .{ .graphics = 2, .compute = 2, .copy = 2 }));
+    try std.testing.expectEqual(@as(?usize, null), oldest(view, .{ .graphics = std.math.maxInt(u64), .compute = 2, .copy = 2 }));
+    try std.testing.expectEqual(@as(?usize, null), oldest(view, .{ .graphics = 2, .compute = std.math.maxInt(u64), .copy = 2 }));
+    try std.testing.expectEqual(@as(?usize, null), oldest(view, .{ .graphics = 2, .compute = 2, .copy = std.math.maxInt(u64) }));
     var none = view;
     none.len = 5;
     try std.testing.expectEqual(@as(?usize, null), oldest(none, .{ .graphics = 10, .compute = 10, .copy = 10 }));
