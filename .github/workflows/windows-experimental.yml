@@ -58,8 +58,16 @@ jobs:
       - name: PSO queue contract tests
         shell: pwsh
         run: |
-          cargo test --locked -p larp-gpu
-          if ($LASTEXITCODE -ne 0) { throw 'larp-gpu tests failed' }
+          $ErrorActionPreference = 'Continue'
+          $allOutput = (& cargo test --locked -p larp-gpu 2>&1 | Out-String)
+          $allStatus = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          Write-Host $allOutput
+          if ($allStatus -ne 0) {
+            $detail = $allOutput.Substring([Math]::Max(0, $allOutput.Length - 10000)).Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error::$detail"
+            throw 'larp-gpu tests failed'
+          }
           $ErrorActionPreference = 'Continue'
           $output = (& cargo test --locked -p larp-gpu --features zig-pso-prototype pipeline::make::tests::zig_pso_ffi_real_pending 2>&1 | Out-String)
           $status = $LASTEXITCODE
