@@ -31,6 +31,18 @@ unsafe extern "C" {
         widths: *const u8, n: usize, per: usize, blocks: usize,
         src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
     ) -> u8;
+    fn larp_zig_bcpack_avx2_simd(
+        models: *const ModelTable,
+        widths: *const u8, n: usize, per: usize, blocks: usize,
+        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
+    ) -> u8;
+    #[cfg(feature = "zig-texture")]
+    pub(super) fn larp_zig_bcpack_avx2_stream(
+        models: *const std::ffi::c_void, widths: *const u8, per: usize, blocks: usize,
+        src: *const u8, src_len: usize, simd: bool,
+        sink: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize) -> u8,
+        context: *mut std::ffi::c_void,
+    ) -> u8;
 }
 
 pub(super) fn models(
@@ -61,16 +73,29 @@ pub(super) fn on() -> bool {
     })
 }
 
+pub(super) fn simd_on() -> bool {
+    static SIMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SIMD.get_or_init(|| std::env::var_os("LARP_BCPACK_SIMD").is_some_and(|v| v == "1"))
+}
+
 pub(super) fn lanes(
     t: &Tables, widths: &[u8], per: usize, blocks: usize,
     src: &[u8], records: &mut [u8],
+) -> Result<(), Error> {
+    lanes_impl(t, widths, per, blocks, src, records, simd_on())
+}
+
+pub(super) fn lanes_impl(
+    t: &Tables, widths: &[u8], per: usize, blocks: usize,
+    src: &[u8], records: &mut [u8], simd: bool,
 ) -> Result<(), Error> {
     assert!(std::is_x86_feature_detected!("avx2"));
     // SAFETY: feature detection precedes entry; model tables live with `t`;
     // the input and output slices are valid and do not overlap. Zig validates
     // the layout and lengths before accessing them.
+    let function = if simd { larp_zig_bcpack_avx2_simd } else { larp_zig_bcpack_avx2 };
     let ok = unsafe {
-        larp_zig_bcpack_avx2(t.models.as_ptr(), widths.as_ptr(), widths.len(), per, blocks,
+        function(t.models.as_ptr(), widths.as_ptr(), widths.len(), per, blocks,
             src.as_ptr(), src.len(), records.as_mut_ptr(), records.len())
     };
     if ok == 1 { Ok(()) } else { Err(Error("the stream ends early or is corrupt")) }

@@ -429,6 +429,17 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
+    #[cfg(feature = "zig-texture")]
+    if matches!(bc, 1 | 3 | 4 | 5) && avx2::on() && fusion_on() {
+        // Do not expose partially reconstructed output when the entropy
+        // stream ends early. The temporary is BC-sized, not record-sized.
+        let mut output = vec![0u8; dst.len()];
+        if !zig_plain_stream(bc, widths, per, src, &mut output, tables, avx2::simd_on()) {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
+        dst.copy_from_slice(&output);
+        return Ok(());
+    }
     let mut records = vec![0u8; blocks * stride];
     if avx2::on() {
         avx2::lanes(tables, widths, per, blocks, src, &mut records)?;
@@ -543,6 +554,37 @@ unsafe extern "C" {
         rank1: *const [u8; 256], rank3a: *const [u8; 64], rank3c: *const [u8; 256],
         rank4: *const [u8; 64], rank5: *const [u8; 64],
     ) -> u8;
+    fn larp_zig_bcpack_plain_stream(
+        bc: u8, models: *const std::ffi::c_void, widths: *const u8, per: usize,
+        src: *const u8, src_len: usize, out: *mut u8, out_len: usize,
+        dictionary: *const Plain, dictionary_len: usize,
+        rank1: *const [u8; 256], rank3a: *const [u8; 64], rank3c: *const [u8; 256],
+        rank4: *const [u8; 64], rank5: *const [u8; 64], simd: bool,
+        scheduler: unsafe extern "C" fn(
+            *const std::ffi::c_void, *const u8, usize, usize, *const u8, usize, bool,
+            unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize) -> u8,
+            *mut std::ffi::c_void,
+        ) -> u8,
+    ) -> u8;
+}
+
+#[cfg(feature = "zig-texture")]
+fn fusion_on() -> bool {
+    static FUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FUSION.get_or_init(|| std::env::var_os("LARP_BCPACK_FUSION").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "zig-texture")]
+fn zig_plain_stream(bc: u8, widths: &[u8], per: usize, src: &[u8], out: &mut [u8], t: &Tables, simd: bool) -> bool {
+    if widths.len() != 12 || !std::is_x86_feature_detected!("avx2") { return false; }
+    let dictionary = match bc { 1 => &t.bc1, 3 => &t.bc3, 4 => &t.bc4, 5 => &t.bc5, _ => return false };
+    // SAFETY: the AVX2 check precedes entry, all borrowed buffers and tables
+    // outlive the synchronous scheduler and callback, and they do not alias.
+    unsafe {
+        larp_zig_bcpack_plain_stream(bc, t.models.as_ptr().cast(), widths.as_ptr(), per,
+            src.as_ptr(), src.len(), out.as_mut_ptr(), out.len(), dictionary.as_ptr(), dictionary.len(),
+            &t.rank1, &t.rank3a, &t.rank3c, &t.rank4, &t.rank5, simd, avx2::larp_zig_bcpack_avx2_stream) != 0
+    }
 }
 
 #[cfg(feature = "zig-texture")]
@@ -1662,6 +1704,7 @@ mod tests {
         per: usize,
         blocks: usize,
         ctrl: bool,
+        valid_bc6: bool,
         rng: &mut Rng,
     ) -> (Vec<u8>, Vec<u8>) {
         let stride = widths.len() * per;
@@ -1682,6 +1725,9 @@ mod tests {
                         sample(t, model, rng),
                         if per == 2 { sample(t, model, rng) } else { 0 },
                     ];
+                    if valid_bc6 && j == 15 && pair[0] >= 14 {
+                        continue;
+                    }
                     if ctrl
                         && j == 15
                         && t.ctrl7[usize::from(pair[1] & 15) << 5 | usize::from(pair[0] & 31)] == 0
@@ -1774,7 +1820,7 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 if !matches!(bc, 1 | 3 | 4 | 5) { continue; }
                 for blocks in [1, 17, 257, 1000] {
-                    let (src, records) = random_stream(&t, widths, per, blocks, false, &mut rng);
+                    let (src, records) = random_stream(&t, widths, per, blocks, false, false, &mut rng);
                     let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
                     let mut expected = vec![0; blocks * bytes];
                     let input = records.chunks_exact(widths.len() * per);
@@ -1789,6 +1835,50 @@ mod tests {
                     let mut actual = vec![0; expected.len()];
                     decode(bc, &src, &mut actual, &t).unwrap();
                     assert_eq!(actual, expected, "BC{bc}, {blocks} blocks");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn fused_plain_matches_unfused_on_valid_and_corrupt_streams() {
+        if !std::is_x86_feature_detected!("avx2") { return; }
+        let mut rng = Rng(0xa117_291c_9972_031f);
+        for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            if fusion_on() && avx2::on() {
+                for bc in [1, 3, 4, 5] {
+                    let size = if bc == 1 || bc == 4 { 8 } else { 16 };
+                    let mut untouched = vec![0x5a; size * 17];
+                    assert!(decode(bc, &[], &mut untouched, &t).is_err());
+                    assert!(untouched.iter().all(|&b| b == 0x5a));
+                }
+            }
+            for (bc, widths, per) in LAYOUTS {
+                if !matches!(bc, 1 | 3 | 4 | 5) { continue; }
+                for blocks in [1, 2, 17, 255, 256, 257, 1000] {
+                    let (src, _) = random_stream(&t, widths, per, blocks, false, false, &mut rng);
+                    let mut mutated = src.clone();
+                    let index = rng.below(mutated.len() as u64) as usize;
+                    mutated[index] ^= 0x80;
+                    for input in [&src[..], &src[..src.len() / 2], &src[..0], &mutated[..]] {
+                        let mut records = vec![0; blocks * widths.len() * per];
+                        let mut next = input.iter().copied();
+                        let ok = lanes(&t, widths, per, blocks, |_| next.next(), &mut records).is_ok();
+                        let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+                        let mut expected = vec![0; blocks * bytes];
+                        if ok { assert!(zig_plain(bc, &records, &mut expected, &t)); }
+                        for simd in [false, true] {
+                            let mut guarded = vec![0xa5; blocks * bytes + 32];
+                            let len = guarded.len();
+                            let actual = &mut guarded[16..len - 16];
+                            let fused = zig_plain_stream(bc, widths, per, input, actual, &t, simd);
+                            assert_eq!(fused, ok, "BC{bc}, {blocks} blocks, SIMD={simd}");
+                            if ok { assert_eq!(actual, expected, "BC{bc}, {blocks} blocks, SIMD={simd}"); }
+                            assert!(guarded[..16].iter().all(|&b| b == 0xa5));
+                            assert!(guarded[len - 16..].iter().all(|&b| b == 0xa5));
+                        }
+                    }
                 }
             }
         }
@@ -1949,7 +2039,7 @@ mod tests {
         for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
             for (bc, widths, per) in LAYOUTS {
                 for blocks in [1, 2, 17, 255, 256, 257, 1000] {
-                    let (src, records) = random_stream(&t, widths, per, blocks, bc == 7, &mut rng);
+                    let (src, records) = random_stream(&t, widths, per, blocks, bc == 7, false, &mut rng);
                     let mut inputs = vec![src.clone(), src[..src.len() / 2].to_vec(), vec![0; src.len()]];
                     for _ in 0..3 {
                         let mut changed = src.clone();
@@ -1990,7 +2080,7 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 for blocks in [1, 2, 3, 17, 255, 256, 257, 1000, 3000] {
                     let (src, records) =
-                        random_stream(&t, widths, per, blocks, shipped && bc == 7, &mut rng);
+                        random_stream(&t, widths, per, blocks, shipped && bc == 7, false, &mut rng);
                     let mut inputs = vec![
                         src.clone(),
                         stream(&t, widths, per, &random_records(widths, per, blocks, false)),
@@ -2010,10 +2100,14 @@ mod tests {
                             (vec![0x5au8; records.len()], vec![0xa5u8; records.len()]);
                         let mut next = input.iter().copied();
                         let w = lanes(&t, widths, per, blocks, |_| next.next(), &mut want);
-                        let g = avx2::lanes(&t, widths, per, blocks, input, &mut got);
+                        let g = avx2::lanes_impl(&t, widths, per, blocks, input, &mut got, false);
+                        let mut simd = vec![0xa5u8; records.len()];
+                        let v = avx2::lanes_impl(&t, widths, per, blocks, input, &mut simd, true);
                         assert_eq!(g, w, "BC{bc}, {blocks} blocks, input {n}");
+                        assert_eq!(v, w, "SIMD BC{bc}, {blocks} blocks, input {n}");
                         if w.is_ok() {
                             assert!(got == want, "BC{bc}, {blocks} blocks, input {n}");
+                            assert!(simd == want, "SIMD BC{bc}, {blocks} blocks, input {n}");
                         } else {
                             errors += 1;
                         }
@@ -2046,9 +2140,13 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 let blocks = 1 << 14;
                 let src = if name == "uniform" {
-                    stream(t, widths, per, &random_records(widths, per, blocks, false))
+                    {
+                        let mut records = random_records(widths, per, blocks, bc == 7);
+                        if bc == 6 { for r in &mut records { r[30] %= 14; } }
+                        stream(t, widths, per, &records)
+                    }
                 } else {
-                    random_stream(t, widths, per, blocks, bc == 7, &mut rng).0
+                    random_stream(t, widths, per, blocks, bc == 7, bc == 6, &mut rng).0
                 };
                 let mut out = vec![0u8; blocks * widths.len() * per];
                 let runs = 40;
@@ -2076,6 +2174,20 @@ mod tests {
                     println!("BC{bc} {name}: Zig scalar {:.1} ns/block, Zig AVX2 {:.1} ns/block",
                         zig * 1e9 / blocks as f64, fast * 1e9 / blocks as f64);
                 }
+                // Separate end-to-end timing: includes record allocation and BC
+                // reconstruction. This is synthetic input, not a game/FPS test.
+                let block_bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+                let mut bc_out = vec![0u8; blocks * block_bytes];
+                let mut full = f64::MAX;
+                for _ in 0..runs {
+                    let started = std::time::Instant::now();
+                    decode(bc, std::hint::black_box(&src), std::hint::black_box(&mut bc_out), t).unwrap();
+                    full = full.min(started.elapsed().as_secs_f64());
+                }
+                println!("BC{bc} {name}: full decode {:.1} ns/block, {:.3} GB/s BC output, {:.3} GB/s compressed input (decimal)",
+                    full * 1e9 / blocks as f64,
+                    bc_out.len() as f64 / full / 1e9,
+                    src.len() as f64 / full / 1e9);
                 all_scalar += scalar;
                 all_avx2 += fast;
                 println!(
