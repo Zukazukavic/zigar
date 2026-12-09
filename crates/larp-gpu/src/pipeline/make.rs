@@ -1649,12 +1649,14 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
         unsafe extern "C" {
-            fn larp_pso_pool_create_v2(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8, u8) -> u8, release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
+            fn larp_pso_pool_create_v2(user: *mut c_void, callback: unsafe extern "C" fn(*mut c_void, usize, usize, u8, u8) -> u8, finalize: unsafe extern "C" fn(*mut c_void, usize, u8), release: unsafe extern "C" fn(*mut c_void, usize), workers: usize) -> *mut c_void;
             fn larp_pso_node_size() -> usize;
             fn larp_pso_node_align() -> usize;
             fn larp_pso_node_init(node: *mut c_void);
             fn larp_pso_pool_submit_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, generation: *mut u64) -> u8;
             fn larp_pso_pool_bump_node(pool: *mut c_void, node: *mut c_void, generation: u64) -> u8;
+            fn larp_pso_pool_submit_warm_node(pool: *mut c_void, node: *mut c_void, token: usize, epoch: usize, generation: *mut u64) -> u8;
+            fn larp_pso_pool_request_warm_node(pool: *mut c_void, node: *mut c_void, generation: u64) -> u8;
             fn larp_pso_node_wait(node: *mut c_void, generation: u64, timeout_ns: u64) -> u8;
             fn larp_pso_pool_submit(pool: *mut c_void, token: usize, epoch: usize, priority: u8) -> u8;
             fn larp_pso_pool_destroy(pool: *mut c_void);
@@ -1697,34 +1699,54 @@ mod tests {
         struct Hooks {
             allow: AtomicBool,
             started: AtomicBool,
+            warm_started: AtomicBool,
             completed: AtomicUsize,
             borrowed: AtomicUsize,
             reclaimed: AtomicUsize,
             first_borrowed: AtomicUsize,
             second_borrowed: AtomicUsize,
+            staged_owner: AtomicUsize,
+            staged: Mutex<Option<super::super::host::HostPipeline>>,
+            discard_entered: AtomicBool,
+            hold_discard: AtomicBool,
+        }
+        impl Hooks {
+            fn new() -> Self {
+                Self {
+                    allow: AtomicBool::new(false), started: AtomicBool::new(false),
+                    warm_started: AtomicBool::new(false), completed: AtomicUsize::new(0),
+                    borrowed: AtomicUsize::new(0), reclaimed: AtomicUsize::new(0),
+                    first_borrowed: AtomicUsize::new(0), second_borrowed: AtomicUsize::new(0),
+                    staged_owner: AtomicUsize::new(0), staged: Mutex::new(None),
+                    discard_entered: AtomicBool::new(false), hold_discard: AtomicBool::new(false),
+                }
+            }
         }
         struct Pool<'a> { raw: *mut c_void, hooks: &'a Hooks }
         impl Drop for Pool<'_> {
             fn drop(&mut self) {
                 self.hooks.allow.store(true, Ordering::Release);
+                self.hooks.hold_discard.store(false, Ordering::Release);
                 unsafe { larp_pso_pool_destroy(self.raw) };
             }
         }
-        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, _: u8, borrowed: u8) -> u8 {
+        unsafe extern "C" fn process(context: *mut c_void, token: usize, _: usize, requested: u8, borrowed: u8) -> u8 {
             let hooks = unsafe { &*context.cast::<Hooks>() };
+            if borrowed != 0 && requested == 0 { hooks.warm_started.store(true, Ordering::Relaxed); }
             hooks.started.store(true, Ordering::Release);
             while !hooks.allow.load(Ordering::Acquire) { std::thread::yield_now(); }
             let success = if borrowed != 0 {
                 // The managed link retains the Arc until reclaim, after both
                 // ring/overflow links and their hazard scans have completed.
                 let pending = unsafe { &*(token as *const Pending) };
-                assert!(pending.made.get().is_some());
+                let staged = hooks.staged_owner.load(Ordering::Acquire) == token;
+                if !staged { assert!(pending.made.get().is_some()); }
                 match hooks.borrowed.fetch_add(1, Ordering::SeqCst) {
                     0 => hooks.first_borrowed.store(token, Ordering::SeqCst),
                     1 => hooks.second_borrowed.store(token, Ordering::SeqCst),
                     _ => {},
                 }
-                u8::from(pending.made.get().is_some_and(|pipeline| pipeline.is_some()))
+                if staged { 2 } else { u8::from(pending.made.get().is_some_and(|pipeline| pipeline.is_some())) }
             } else {
                 drop(unsafe { Arc::from_raw(token as *const Pending) });
                 1
@@ -1732,24 +1754,39 @@ mod tests {
             hooks.completed.fetch_add(1, Ordering::SeqCst);
             success
         }
+        // Test-only staged result; production has not adopted this protocol.
+        unsafe extern "C" fn finalize(context: *mut c_void, token: usize, keep: u8) {
+            let hooks = unsafe { &*context.cast::<Hooks>() };
+            if hooks.staged_owner.load(Ordering::Acquire) != token { return; }
+            let pipeline = hooks.staged.lock().unwrap().take();
+            if keep != 0 {
+                let pending = unsafe { &*(token as *const Pending) };
+                assert!(pending.made.set(pipeline).is_ok());
+            } else {
+                hooks.discard_entered.store(true, Ordering::Release);
+                while hooks.hold_discard.load(Ordering::Acquire) { std::thread::yield_now(); }
+                drop(pipeline);
+            }
+        }
         unsafe extern "C" fn reclaim(context: *mut c_void, token: usize) {
             let hooks = unsafe { &*context.cast::<Hooks>() };
             hooks.reclaimed.fetch_add(1, Ordering::SeqCst);
             drop(unsafe { Arc::from_raw(token as *const Pending) });
         }
         let releases = Arc::new(AtomicUsize::new(0));
-        // SAFETY: the fake vtable is valid for IUnknown release, the only
-        // operation the test performs on either interface.
-        let pso = unsafe { ID3D12PipelineState::from_raw(fake(&releases)) };
-        let root = unsafe { ID3D12RootSignature::from_raw(fake(&releases)) };
+        fn fake_pipeline(releases: &Arc<AtomicUsize>) -> super::super::host::HostPipeline {
+            // Only IUnknown::Release is invoked on these test doubles.
+            let pso = unsafe { ID3D12PipelineState::from_raw(fake(releases)) };
+            let root = unsafe { ID3D12RootSignature::from_raw(fake(releases)) };
+            super::super::host::HostPipeline {
+                compute: false, mesh: false, pso, root, stages: Vec::new(),
+                slots: 0, inputs: Vec::new(), rects: false, name: String::new(),
+                state: String::new(), samples: 1, sample_mask: u32::MAX,
+                quad_stage: false, card_name: std::sync::OnceLock::new(),
+            }
+        }
         let pending = Arc::new(Pending::new(Vec::new(), None));
-        let pipeline = super::super::host::HostPipeline {
-            compute: false, mesh: false, pso, root, stages: Vec::new(),
-            slots: 0, inputs: Vec::new(), rects: false, name: String::new(),
-            state: String::new(), samples: 1, sample_mask: u32::MAX,
-            quad_stage: false, card_name: std::sync::OnceLock::new(),
-        };
-        assert!(pending.made.set(Some(pipeline)).is_ok());
+        assert!(pending.made.set(Some(fake_pipeline(&releases))).is_ok());
         let weak = Arc::downgrade(&pending);
         let ring_pending = Arc::new(Pending::new(Vec::new(), None));
         assert!(ring_pending.made.set(None).is_ok());
@@ -1760,13 +1797,8 @@ mod tests {
         assert!(unsafe { larp_pso_node_align() } <= std::mem::align_of::<ZigPsoTestNode>());
         // The allocation is now stable inside Arc and is unpublished.
         unsafe { larp_pso_node_init(node); larp_pso_node_init(ring_node); }
-        let hooks = Hooks {
-            allow: AtomicBool::new(false), started: AtomicBool::new(false),
-            completed: AtomicUsize::new(0), borrowed: AtomicUsize::new(0),
-            reclaimed: AtomicUsize::new(0), first_borrowed: AtomicUsize::new(0),
-            second_borrowed: AtomicUsize::new(0),
-        };
-        let pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&hooks).cast_mut().cast(), process, reclaim, 1) };
+        let hooks = Hooks::new();
+        let pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
         assert!(!pool.is_null());
         let guard = Pool { raw: pool, hooks: &hooks };
         let submit = |epoch: usize| {
@@ -1817,6 +1849,80 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert!(ring_weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 2);
+
+        // A real Pending begins as warm work; a request made while its worker
+        // callback is blocked must promote the in-flight generation.
+        let warm = Arc::new(Pending::new(Vec::new(), None));
+        assert!(warm.made.set(None).is_ok());
+        let warm_weak = Arc::downgrade(&warm);
+        let warm_node = warm.zig_test_node.0.get().cast::<c_void>();
+        unsafe { larp_pso_node_init(warm_node) };
+        let warm_hooks = Hooks::new();
+        let warm_pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&warm_hooks).cast_mut().cast(), process, finalize, reclaim, 1) };
+        assert!(!warm_pool.is_null());
+        let warm_guard = Pool { raw: warm_pool, hooks: &warm_hooks };
+        let warm_raw = Arc::into_raw(Arc::clone(&warm)) as usize;
+        let mut warm_generation = 0;
+        let status = unsafe { larp_pso_pool_submit_warm_node(warm_pool, warm_node, warm_raw, 0, &mut warm_generation) };
+        if status != 1 { drop(unsafe { Arc::from_raw(warm_raw as *const Pending) }); }
+        assert_eq!(status, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !warm_hooks.started.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "warm callback did not start");
+            std::thread::yield_now();
+        }
+        assert!(warm_hooks.warm_started.load(Ordering::Relaxed));
+        assert_eq!(unsafe { larp_pso_pool_request_warm_node(warm_pool, warm_node, warm_generation) }, 2);
+        warm_hooks.allow.store(true, Ordering::Release);
+        assert_eq!(unsafe { larp_pso_node_wait(warm_node, warm_generation, 10_000_000_000) }, 2);
+        drop(warm_guard);
+        assert_eq!(warm_hooks.borrowed.load(Ordering::SeqCst), 1);
+        assert_eq!(warm_hooks.reclaimed.load(Ordering::SeqCst), 1);
+        drop(warm);
+        assert!(warm_weak.upgrade().is_none());
+
+        // Hold discard finalization while a distinct Pending is requested.
+        // The first node stays live and cannot be reused during retirement.
+        let discarded = Arc::new(Pending::new(Vec::new(), None));
+        let discarded_weak = Arc::downgrade(&discarded);
+        let discarded_node = discarded.zig_test_node.0.get().cast::<c_void>();
+        unsafe { larp_pso_node_init(discarded_node) };
+        let discard_hooks = Hooks::new();
+        *discard_hooks.staged.lock().unwrap() = Some(fake_pipeline(&releases));
+        discard_hooks.staged_owner.store(Arc::as_ptr(&discarded) as usize, Ordering::Release);
+        discard_hooks.allow.store(true, Ordering::Release);
+        discard_hooks.hold_discard.store(true, Ordering::Release);
+        let discard_pool = unsafe { larp_pso_pool_create_v2(std::ptr::from_ref(&discard_hooks).cast_mut().cast(), process, finalize, reclaim, 2) };
+        assert!(!discard_pool.is_null());
+        let discard_guard = Pool { raw: discard_pool, hooks: &discard_hooks };
+        let discarded_raw = Arc::into_raw(Arc::clone(&discarded)) as usize;
+        let mut discarded_generation = 0;
+        let status = unsafe { larp_pso_pool_submit_warm_node(discard_pool, discarded_node, discarded_raw, 0, &mut discarded_generation) };
+        if status != 1 { drop(unsafe { Arc::from_raw(discarded_raw as *const Pending) }); }
+        assert_eq!(status, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !discard_hooks.discard_entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "discard finalizer did not start");
+            std::thread::yield_now();
+        }
+        assert_eq!(unsafe { larp_pso_node_wait(discarded_node, discarded_generation, 10_000_000) }, 3);
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
+        let fresh = Arc::new(Pending::new(Vec::new(), None));
+        assert!(fresh.made.set(None).is_ok());
+        let fresh_node = fresh.zig_test_node.0.get().cast::<c_void>();
+        unsafe { larp_pso_node_init(fresh_node) };
+        let fresh_raw = Arc::into_raw(Arc::clone(&fresh)) as usize;
+        let mut fresh_generation = 0;
+        let status = unsafe { larp_pso_pool_submit_node(discard_pool, fresh_node, fresh_raw, 0, &mut fresh_generation) };
+        if status != 1 && status != 2 { drop(unsafe { Arc::from_raw(fresh_raw as *const Pending) }); }
+        assert!(status == 1 || status == 2);
+        assert_eq!(unsafe { larp_pso_node_wait(fresh_node, fresh_generation, 10_000_000_000) }, 2);
+        discard_hooks.hold_discard.store(false, Ordering::Release);
+        drop(discard_guard);
+        assert_eq!(releases.load(Ordering::SeqCst), 4);
+        drop(discarded);
+        drop(fresh);
+        assert!(discarded_weak.upgrade().is_none());
     }
 
     #[test]

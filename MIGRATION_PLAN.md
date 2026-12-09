@@ -586,3 +586,16 @@ Elixir не является нативным C ABI компонентом в т
   futex; ABI ожидает результат по generation. В Windows FFI-тесте реальные
   `Pending` с `Some`/`None` проверяют оба результата. Warmup в этот контур
   ещё не переключён, production `make.rs` и fallback не изменены.
+- [~] В рабочем дереве managed warmup ставится в bounded warm ring; запрос
+  той же generation переводит queued/compiling warmup в requested. Реальный
+  `Pending` включён в расширенный FFI-тест, Windows CI этого набора ещё не
+  выполнялся. Экспериментальный путь пока сохраняет все успешные warmup PSO:
+  двухфазная публикация/отложенный discard не готова, поэтому это не замена
+  production и может удерживать значительно больше памяти.
+- [~] В рабочем дереве добавлено двухфазное решение warmup: CAS выбирает
+  discard или publishing, callback finalize должен опубликовать/освободить
+  отложенный результат до Ready/Failed. Локальный C ABI тест проверяет
+  in-flight promotion и discard; текущий Rust FFI тест использует заранее
+  опубликованные mock результаты и не проверяет Release staged PSO. Сам
+  production `Pending::make` не подключён, а повторная постановка после
+  discard при ещё не завершённом retirement не гарантирована. CI не запускался.
