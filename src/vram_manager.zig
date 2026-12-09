@@ -62,6 +62,13 @@ pub fn canGrow(target: u64, used: u64, grown: u64, bytes: u64) bool {
     return grown <= headroom and bytes <= headroom - grown;
 }
 
+/// Compatibility policy for device-local shadow copies: preserve one fifth
+/// of the process budget for other allocations. Reservations are serialized
+/// with the caller's budget snapshot; this function performs no allocation.
+pub fn canPlace(budget: u64, used: u64, reserved: u64, bytes: u64) bool {
+    return canGrow((budget / 10) * 8, used, reserved, bytes);
+}
+
 /// A caller-owned SoA view; no allocation or locks are performed here.
 /// A candidate must be independently pageable and not aliased, pinned,
 /// pending a copy, or referenced by a recording command list. The three
@@ -103,6 +110,9 @@ pub fn oldest(view: CandidateView, completed: Completed) ?usize {
 
 export fn larp_vram_existing_reserve(budget: u64) callconv(.C) u64 {
     return existingReserve(budget);
+}
+export fn larp_vram_can_place(budget: u64, used: u64, reserved: u64, bytes: u64) callconv(.C) u8 {
+    return @intFromBool(canPlace(budget, used, reserved, bytes));
 }
 export fn larp_vram_can_grow(target: u64, used: u64, grown: u64, bytes: u64) callconv(.C) u8 {
     return @intFromBool(canGrow(target, used, grown, bytes));
@@ -171,4 +181,11 @@ test "growth admission is bounded and overflow safe" {
 test "free heap reserve stays bounded" {
     try std.testing.expectEqual(@as(u64, 256 * mib), existingReserve(2 * gib));
     try std.testing.expectEqual(@as(u64, gib), existingReserve(32 * gib));
+}
+
+test "shadow copy admission respects pending reservations and overflow" {
+    try std.testing.expect(canPlace(100, 60, 10, 10));
+    try std.testing.expect(!canPlace(100, 60, 10, 11));
+    try std.testing.expect(!canPlace(100, 81, 0, 0));
+    try std.testing.expect(!canPlace(std.math.maxInt(u64), 2, std.math.maxInt(u64), 3));
 }

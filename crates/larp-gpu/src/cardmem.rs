@@ -54,6 +54,7 @@ struct VramLimits { target: u64, pressure_enter: u64, pressure_exit: u64, high_c
 
 unsafe extern "C" {
     fn larp_vram_can_grow(target: u64, used: u64, grown: u64, bytes: u64) -> u8;
+    fn larp_vram_can_place(budget: u64, used: u64, reserved: u64, bytes: u64) -> u8;
     fn larp_vram_limits(budget: *const VramBudget, out: *mut VramLimits);
     fn larp_vram_existing_reserve(budget: u64) -> u64;
 }
@@ -160,40 +161,56 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Copy allocations admitted since this exact budget snapshot.
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+impl Look {
+    fn reserve_place(&mut self, bytes: u64) -> bool {
+        let Some(f) = self.figures else { return true };
+        // Both the snapshot and reservations are protected by LOOK; a reset
+        // cannot interleave between the admission test and its reservation.
+        let allowed = unsafe { larp_vram_can_place(f.budget, f.used, self.placed, bytes) != 0 };
+        if allowed { self.placed += bytes; }
+        allowed
+    }
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+fn with_look<R>(f: impl FnOnce(&mut Look) -> R) -> ((Option<Figures>, u64), R) {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+    let refresh = l.at.is_none_or(|at| l.frame != frame || at.elapsed() >= HELD);
+    if refresh {
+        let asked = ASKED.load(Relaxed);
+        l.figures = crate::host::host().and_then(|h| {
+            let [system, used, ..] = h.video_memory()?;
+            Some(Figures {
+                budget: if asked == 0 { system } else { system.min(asked) },
+                system,
+                used,
+                capacity: h.dedicated_video_memory(),
+            })
+        });
+        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        l.placed = 0;
+        (l.frame, l.at) = (frame, Some(Instant::now()));
+        add(LOOKS, 1);
+        if l.figures.is_some_and(|f| f.used > f.target()) { add(LOOKS_OVER, 1); }
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| {
-        let [system, used, ..] = h.video_memory()?;
-        Some(Figures {
-            budget: if asked == 0 { system } else { system.min(asked) },
-            system,
-            used,
-            capacity: h.dedicated_video_memory(),
-        })
-    });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
-    add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
-    }
-    let (figures, heaps) = (l.figures, l.heaps);
+    let result = f(&mut l);
+    let snapshot = (l.figures, l.heaps);
     drop(l);
-    crate::texheap::keep_spares(spare_blocks(figures));
-    (figures, heaps)
+    if refresh { crate::texheap::keep_spares(spare_blocks(snapshot.0)); }
+    (snapshot, result)
+}
+
+fn look() -> (Option<Figures>, u64) {
+    with_look(|_| ()).0
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
@@ -284,12 +301,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    with_look(|look| look.reserve_place(bytes)).1
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -318,9 +330,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -399,7 +408,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, larp_vram_can_grow, spare_blocks};
+    use super::{Figures, Look, SPARES_ROOM, SPARES_TIGHT, larp_vram_can_grow, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
@@ -415,6 +424,26 @@ mod tests {
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
         Some(Figures { budget, system: budget, used, capacity: budget })
+    }
+
+    #[test]
+    fn concurrent_copy_reservations_do_not_oversubscribe_one_snapshot() {
+        let look = std::sync::Mutex::new(Look {
+            frame: 0, at: None, figures: figures(100, 60), heaps: 0, placed: 0,
+        });
+        let accepted = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                let (look, accepted) = (&look, &accepted);
+                scope.spawn(move || {
+                    if look.lock().unwrap().reserve_place(5) {
+                        accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(look.lock().unwrap().placed, 20);
     }
 
     #[test]
