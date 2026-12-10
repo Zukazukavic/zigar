@@ -37,6 +37,11 @@ unsafe extern "C" {
         src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
     ) -> u8;
     #[cfg(feature = "zig-texture")]
+    fn larp_zig_bcpack_avx2_validate(
+        models: *const ModelTable, widths: *const u8, per: usize, blocks: usize,
+        src: *const u8, src_len: usize, simd: bool,
+    ) -> u8;
+    #[cfg(feature = "zig-texture")]
     pub(super) fn larp_zig_bcpack_avx2_stream(
         models: *const std::ffi::c_void, widths: *const u8, per: usize, blocks: usize,
         src: *const u8, src_len: usize, simd: bool,
@@ -71,6 +76,17 @@ pub(super) fn on() -> bool {
         std::is_x86_feature_detected!("avx2")
             && !std::env::var_os("LARP_BCPACK_SCALAR").is_some_and(|v| v == "1")
     })
+}
+
+#[cfg(feature = "zig-texture")]
+pub(super) fn validate_stream(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], simd: bool) -> bool {
+    if widths.len() != 12 || !std::is_x86_feature_detected!("avx2") { return false; }
+    // SAFETY: CPU and buffer lengths are checked; borrowed tables/input live
+    // for the synchronous call, which never writes the source or tables.
+    unsafe {
+        larp_zig_bcpack_avx2_validate(t.models.as_ptr(), widths.as_ptr(), per, blocks,
+            src.as_ptr(), src.len(), simd) != 0
+    }
 }
 
 pub(super) fn simd_on() -> bool {

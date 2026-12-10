@@ -431,13 +431,17 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     let stride = widths.len() * per;
     #[cfg(feature = "zig-texture")]
     if matches!(bc, 1 | 3 | 4 | 5) && avx2::on() && fusion_on() {
-        // Do not expose partially reconstructed output when the entropy
-        // stream ends early. The temporary is BC-sized, not record-sized.
-        let mut output = vec![0u8; dst.len()];
-        if !zig_plain_stream(bc, widths, per, src, &mut output, tables, avx2::simd_on()) {
+        // A first pass validates the immutable stream before the second
+        // pass writes blocks directly into dst. Plain reconstruction is
+        // total for validated tables and these four formats. This avoids an
+        // output-sized copy at the cost of decoding the rANS stream twice.
+        let simd = avx2::simd_on();
+        if !avx2::validate_stream(tables, widths, per, blocks, src, simd) {
             return Err(Error("the stream ends early or is corrupt"));
         }
-        dst.copy_from_slice(&output);
+        if !zig_plain_stream(bc, widths, per, src, dst, tables, simd) {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
         return Ok(());
     }
     let mut records = vec![0u8; blocks * stride];
@@ -1788,8 +1792,13 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 if bc == 6 || bc == 7 { continue; }
                 for blocks in [1, 2, 17, 255, 256, 257, 1000] {
-                    let records = random_records(widths, per, blocks, false).concat();
+                    let mut records = random_records(widths, per, blocks, false).concat();
                     let stride = widths.len() * per;
+                    // At the start reference 255 is necessarily in the
+                    // dictionary, not unwritten history. Later references
+                    // cross the 255 -> 256 -> 257 ring boundary.
+                    if per == 1 { records[0] = 0; records[1] = 255; }
+                    else { records[0] = 0; records[1] = 0; records[2] = 15; records[3] = 15; }
                     let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
                     let mut expected = vec![0u8; blocks * bytes];
                     let mut actual = vec![0xa5u8; blocks * bytes];
@@ -1868,6 +1877,13 @@ mod tests {
                         let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
                         let mut expected = vec![0; blocks * bytes];
                         if ok { assert!(zig_plain(bc, &records, &mut expected, &t)); }
+                        if fusion_on() && avx2::on() {
+                            let mut destination = vec![0x5a; blocks * bytes];
+                            let result = decode(bc, input, &mut destination, &t);
+                            assert_eq!(result.is_ok(), ok);
+                            if ok { assert_eq!(destination, expected); }
+                            else { assert!(destination.iter().all(|&b| b == 0x5a)); }
+                        }
                         for simd in [false, true] {
                             let mut guarded = vec![0xa5; blocks * bytes + 32];
                             let len = guarded.len();
@@ -1880,6 +1896,43 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "zig-texture")]
+    #[test]
+    fn fused_plain_unaligned_and_concurrent_decoders() {
+        if !std::is_x86_feature_detected!("avx2") { return; }
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x41e2_8812_6149_ff0d);
+        for (bc, widths, per) in LAYOUTS {
+            if !matches!(bc, 1 | 3 | 4 | 5) { continue; }
+            for blocks in [1, 255, 256, 257] {
+                let (src, records) = random_stream(&t, widths, per, blocks, false, false, &mut rng);
+                let block_size = if bc == 1 || bc == 4 { 8 } else { 16 };
+                let mut expected = vec![0; blocks * block_size];
+                assert!(zig_plain(bc, &records, &mut expected, &t));
+                std::thread::scope(|scope| {
+                    for offset in 0..8 {
+                        let src = &src;
+                        let expected = &expected;
+                        let t = &t;
+                        scope.spawn(move || {
+                            let mut unaligned = vec![0; offset + src.len() + 1];
+                            unaligned[offset..offset + src.len()].copy_from_slice(src);
+                            let input = &unaligned[offset..offset + src.len()];
+                            for simd in [false, true] {
+                                let mut output = vec![0xa5; offset + expected.len() + 8];
+                                assert!(zig_plain_stream(bc, widths, per, input,
+                                    &mut output[offset..offset + expected.len()], t, simd));
+                                assert_eq!(&output[offset..offset + expected.len()], expected);
+                                assert!(output[..offset].iter().all(|&b| b == 0xa5));
+                                assert!(output[offset + expected.len()..].iter().all(|&b| b == 0xa5));
+                            }
+                        });
+                    }
+                });
             }
         }
     }
@@ -2178,16 +2231,25 @@ mod tests {
                 // reconstruction. This is synthetic input, not a game/FPS test.
                 let block_bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
                 let mut bc_out = vec![0u8; blocks * block_bytes];
-                let mut full = f64::MAX;
+                // Warm up first; retain all samples instead of cherry-picking
+                // the fastest one. Nearest-rank p95 and min/max expose noise.
+                for _ in 0..5 {
+                    decode(bc, std::hint::black_box(&src), std::hint::black_box(&mut bc_out), t).unwrap();
+                }
+                let mut samples = Vec::with_capacity(runs);
                 for _ in 0..runs {
                     let started = std::time::Instant::now();
                     decode(bc, std::hint::black_box(&src), std::hint::black_box(&mut bc_out), t).unwrap();
-                    full = full.min(started.elapsed().as_secs_f64());
+                    samples.push(started.elapsed().as_secs_f64());
                 }
-                println!("BC{bc} {name}: full decode {:.1} ns/block, {:.3} GB/s BC output, {:.3} GB/s compressed input (decimal)",
-                    full * 1e9 / blocks as f64,
-                    bc_out.len() as f64 / full / 1e9,
-                    src.len() as f64 / full / 1e9);
+                samples.sort_by(f64::total_cmp);
+                let median = (samples[runs / 2 - 1] + samples[runs / 2]) / 2.0;
+                let p95 = samples[(runs * 95).div_ceil(100) - 1];
+                let ns = |t: f64| t * 1e9 / blocks as f64;
+                println!("BC{bc} {name}: full decode n={runs} median {:.1} p95 {:.1} min {:.1} max {:.1} ns/block; median {:.3} GB/s BC output, {:.3} GB/s compressed input (decimal)",
+                    ns(median), ns(p95), ns(samples[0]), ns(samples[runs - 1]),
+                    bc_out.len() as f64 / median / 1e9,
+                    src.len() as f64 / median / 1e9);
                 all_scalar += scalar;
                 all_avx2 += fast;
                 println!(
