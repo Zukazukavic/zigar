@@ -146,18 +146,53 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
-    read_frame_in(data, start, NO_SEAM).map(|(frame, _)| frame)
+    let mut out = Vec::new();
+    let (span, _) = read_frame_at(data, start, NO_SEAM, &mut out)?;
+    let (bits, start, next) = (span.bits, span.start, span.next);
+    Some(Frame { data: out, bits, start, next })
 }
 
-/// [`read_frame`] in `data` with a second buffer from packet `seam` on;
-/// also the bit after the frame's last.
-fn read_frame_in(data: &[u8], start: usize, seam: usize) -> Option<(Frame, usize)> {
+/// [`read_frame`] with the frame's bits written into `out`, a buffer the
+/// caller keeps: read frame after frame of one stream into one buffer and
+/// nothing is allocated per frame after the largest of them has been read.
+///
+/// `out` is cleared first and holds the frame and nothing more: what a longer
+/// frame left in its capacity is out of reach. A frame that runs past the end
+/// of `data` is not read here ([`read_frame_across`]).
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameSpan> {
+    read_frame_at(data, start, NO_SEAM, out).map(|(span, _)| span)
+}
+
+/// Where a frame's bits are in the buffer [`read_frame_into`] filled, and
+/// what the frame says: [`Frame`], but borrowing that buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSpan {
+    /// Bits of the frame, from its length field on.
+    pub bits: usize,
+    /// Bytes of the buffer the frame is in: `&out[..len]`.
+    pub len: usize,
+    /// Bit offset in the input where the frame starts.
+    pub start: usize,
+    /// Bit offset where the next frame starts, `None` when the input has no
+    /// further frame.
+    pub next: Option<usize>,
+}
+
+/// [`read_frame`] in `data` with a second buffer from packet `seam` on, the
+/// frame's bits in `out`; also the bit after the frame's last.
+fn read_frame_at(
+    data: &[u8],
+    start: usize,
+    seam: usize,
+    out: &mut Vec<u8>,
+) -> Option<(FrameSpan, usize)> {
     let mut cursor = Cursor { data, pos: start, seam };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    out.clear();
+    out.reserve(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start, seam };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -197,9 +232,9 @@ fn read_frame_in(data: &[u8], start: usize, seam: usize) -> Option<(Frame, usize
     let end = cursor.pos;
     let next = next_frame(data, start, end, seam);
     Some((
-        Frame {
-            data: out,
+        FrameSpan {
             bits,
+            len: out.len(),
             start,
             next,
         },
@@ -229,7 +264,12 @@ fn crosses_end_in(data: &[u8], start: usize, seam: usize) -> bool {
             None => return length != (1 << i) - 1,
         }
     }
-    length as usize > LENGTH_BITS as usize && length != 0x7fff && read_frame_in(data, start, seam).is_none()
+    if length as usize <= LENGTH_BITS as usize || length == 0x7fff {
+        return false;
+    }
+    // What the bits are is of no interest here, only whether they can be read.
+    let mut out = Vec::new();
+    read_frame_at(data, start, seam, &mut out).is_none()
 }
 
 /// Why [`read_frame_across`] did not read a frame across two buffers.
@@ -261,6 +301,33 @@ pub enum Across {
 /// same one from elsewhere, or a buffer of zeros is not taken for the rest.
 /// (Ported from DropItLikeItsHot 4da900355 / 1fa25c727.)
 pub fn read_frame_across(joined: &[u8], start: usize, seam: usize) -> Result<Frame, Across> {
+    let mut out = Vec::new();
+    let (span, _) = read_frame_across_at(joined, start, seam, &mut out)?;
+    let (bits, start, next) = (span.bits, span.start, span.next);
+    Ok(Frame { data: out, bits, start, next })
+}
+
+/// [`read_frame_across`] with the frame's bits written into `out`, a buffer
+/// the caller keeps, as [`read_frame_into`] does for one buffer: on success
+/// the frame is `&out[..span.len]`, on failure `out` holds bits that are not
+/// a frame read across and is not to be used.
+pub fn read_frame_across_into(
+    joined: &[u8],
+    start: usize,
+    seam: usize,
+    out: &mut Vec<u8>,
+) -> Result<FrameSpan, Across> {
+    read_frame_across_at(joined, start, seam, out).map(|(span, _)| span)
+}
+
+/// [`read_frame_across`] with the bits in `out`; also the bit after the
+/// frame's last.
+fn read_frame_across_at(
+    joined: &[u8],
+    start: usize,
+    seam: usize,
+    out: &mut Vec<u8>,
+) -> Result<(FrameSpan, usize), Across> {
     let seam_bits = seam.checked_mul(PACKET_BITS).ok_or(Across::Other)?;
     if start >= seam_bits {
         return Err(Across::Other);
@@ -272,7 +339,7 @@ pub fn read_frame_across(joined: &[u8], start: usize, seam: usize) -> Result<Fra
         let skip = packet(joined, p).ok_or(Across::Other)?.skip as usize;
         p = next_packet(p + 1, skip, seam).ok_or(Across::Skip)?;
     }
-    let Some((frame, end)) = read_frame_in(joined, start, seam) else {
+    let Some((frame, end)) = read_frame_at(joined, start, seam, out) else {
         return Err(if crosses_end_in(joined, start, seam) {
             Across::Short
         } else {
@@ -292,7 +359,7 @@ pub fn read_frame_across(joined: &[u8], start: usize, seam: usize) -> Result<Fra
             } else {
                 end == p * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize
             };
-            return if continues { Ok(frame) } else { Err(Across::Other) };
+            return if continues { Ok((frame, end)) } else { Err(Across::Other) };
         }
         if header.frames != 0 {
             return Err(Across::Other);
@@ -2455,6 +2522,117 @@ mod tests {
     }
 
     /// `frames` are the one-buffer walk's, bit for bit, at the same places.
+    /// The frames of `data` as [`walk`] reads them, but with one buffer kept
+    /// for the bits of them all ([`read_frame_into`]). After each frame, junk
+    /// is left in the buffer past it, so that a read which did not clear it,
+    /// or a length that did not cover the frame alone, shows.
+    fn walk_into(data: &[u8], out: &mut Vec<u8>) -> Vec<(Vec<u8>, usize, Option<usize>)> {
+        let mut frames = Vec::new();
+        let mut at = packet(data, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+        while let Some(span) = at.and_then(|bit| read_frame_into(data, bit, out)) {
+            let (bits, next) = (span.bits, span.next);
+            frames.push((out[..span.len].to_vec(), bits, next));
+            out.resize(out.len() + 97, 0xa5);
+            at = next;
+        }
+        frames
+    }
+
+    /// [`split_walk`] with one reused frame buffer: [`read_frame_into`] in each
+    /// input, [`read_frame_across_into`] at the edge.
+    fn split_walk_into(data: &[u8], split: usize, out: &mut Vec<u8>) -> Result<(Vec<(Vec<u8>, usize, Option<usize>)>, usize), (usize, Across)> {
+        let (a, b) = data.split_at(split * PACKET_BYTES);
+        let mut frames = Vec::new();
+        let mut crossed = 0;
+        let mut at = Some(HEADER_BITS + packet(a, 0).unwrap().first_frame_bit as usize);
+        let mut in_b = None;
+        while let Some(bit) = at {
+            let Some(span) = read_frame_into(a, bit, out) else {
+                if crosses_end(a, bit) {
+                    crossed += 1;
+                    let (joined, start, seam) = joined(a, b, bit);
+                    let span = read_frame_across_into(&joined, start, seam, out).map_err(|why| (bit, why))?;
+                    let shift = bit - start;
+                    frames.push((out[..span.len].to_vec(), span.bits, span.next.map(|n| n + shift)));
+                    in_b = Some(span.next.map(|n| n - seam * PACKET_BITS));
+                }
+                break;
+            };
+            let (bits, next) = (span.bits, span.next);
+            frames.push((out[..span.len].to_vec(), bits, next));
+            out.resize(out.len() + 97, 0xa5);
+            at = next;
+        }
+        let mut at = in_b.unwrap_or_else(|| packet(b, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize));
+        while let Some(span) = at.and_then(|bit| read_frame_into(b, bit, out)) {
+            let (bits, next) = (span.bits, span.next);
+            frames.push((out[..span.len].to_vec(), bits, next.map(|n| n + split * PACKET_BYTES * 8)));
+            out.resize(out.len() + 97, 0xa5);
+            at = next;
+        }
+        Ok((frames, crossed))
+    }
+
+    /// A frame read into a buffer the caller keeps is the frame read into a
+    /// buffer of its own: the same bits, the same length, the same place of
+    /// the next. Streams of frames of noise of every density, and the same
+    /// streams with a packet's header damaged, walked whole; and a stream
+    /// split at every packet edge, its frame across the edge read the same.
+    #[test]
+    fn a_reused_frame_buffer_holds_the_same_bits_as_a_fresh_one() {
+        let mut noise = Noise(0x51ed_2701_9f3d_e3ed);
+        for round in 0..24 {
+            let packets = 1 + round % 4;
+            let (data, _) = noise_stream(&mut noise, packets, [0, 1, 2][round % 3]);
+            let whole = walk(&data);
+            assert!(whole.len() > 1, "round {round}: {} frames", whole.len());
+            let mut out = Vec::new();
+            assert_eq!(walk_into(&data, &mut out), whole, "round {round}");
+            // One buffer that has already held a longer frame, and one that
+            // has held nothing, give the same walk.
+            let mut big = Vec::with_capacity(4096);
+            big.resize(4096, 0x5a);
+            assert_eq!(walk_into(&data, &mut big), whole, "round {round}: full buffer");
+            // A packet header damaged: a skip past the buffer, frames
+            // counted wrong, another stream's packets. The reads agree, be it
+            // a frame, nothing, or a shorter walk.
+            for field in [(24usize, 8u32), (11, 15), (26, 6)] {
+                let mut damaged = data.clone();
+                set_bits(&mut damaged, field.0, field.1, 3);
+                assert_eq!(
+                    walk_into(&damaged, &mut out),
+                    walk(&damaged),
+                    "round {round}: header bits {}..{} damaged",
+                    field.0,
+                    field.0 + field.1 as usize
+                );
+            }
+        }
+    }
+
+    /// The same across a split of a stream into two input buffers: the frame
+    /// that runs past the end of the first is the same frame read across, and
+    /// the walk goes on in the second from the same bit.
+    #[test]
+    fn a_reused_frame_buffer_reads_the_frame_across_two_inputs_too() {
+        let mut noise = Noise(0x2f6e_2b1c_a54b_5c93);
+        let mut crossed = 0;
+        for round in 0..16 {
+            let packets = 2 + round % 4;
+            let (data, _) = noise_stream(&mut noise, packets, [0, 1, 2][round % 3]);
+            let whole = walk(&data);
+            let mut out = Vec::new();
+            for split in 1..packets {
+                let what = format!("round {round}, split {split}");
+                let (frames, n) = split_walk_into(&data, split, &mut out)
+                    .unwrap_or_else(|(bit, why)| panic!("{what}: not read across at bit {bit}: {why:?}"));
+                crossed += n;
+                same_frames(&frames, &whole, &what);
+            }
+        }
+        assert!(crossed > 20, "only {crossed} frames crossed an edge");
+    }
+
     fn same_frames(frames: &[(Vec<u8>, usize, Option<usize>)], whole: &[(Vec<u8>, usize, Option<usize>)], what: &str) {
         assert_eq!(frames.len(), whole.len(), "{what}: frames");
         for (i, (got, want)) in frames.iter().zip(whole).enumerate() {

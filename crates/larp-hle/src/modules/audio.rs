@@ -697,6 +697,13 @@ fn rate(context: Context) -> u32 {
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// The bits of the frame being read, in a buffer the voice keeps: the
+    /// frames of a stream are read without allocating on the way
+    /// (`xma::read_frame_into`; `xma_pcm_buffers` counts them).
+    frame: Vec<u8>,
+    /// The samples of the frame being decoded, kept the same way, cleared
+    /// and filled again for every frame.
+    decoded: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -1071,6 +1078,8 @@ impl Xma {
         *voice = Some(Voice {
             decoder,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
+            decoded: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             dry_since: None,
@@ -1428,7 +1437,7 @@ fn decode_with(context: Context, voice: &mut Voice, seams: Seams) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(span) = xma::read_frame_into(data, at, &mut voice.frame) else {
         // This input is used up. A frame that runs past its end goes on in the next input.
         if xma::crosses_end(data, at) {
             seam::add(seam::CROSSED);
@@ -1449,31 +1458,32 @@ fn decode_with(context: Context, voice: &mut Voice, seams: Seams) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let frame = &voice.frame[..span.len];
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.decoded.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(frame, span.bits, &mut voice.decoded) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
-                bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                bits = span.bits,
+                head = ?&frame[..frame.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
         }
     }
-    let mut next = frame.next.unwrap_or(0);
+    let mut next = span.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
     let ends_loop = loop_end != 0
-        && (frame.start == loop_end
-            || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
+        && (span.start == loop_end
+            || (span.start < loop_end && span.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.decoded.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -1481,9 +1491,9 @@ fn decode_with(context: Context, voice: &mut Voice, seams: Seams) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.decoded.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.decoded[skip..]);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -1504,8 +1514,8 @@ fn decode_across(context: Context, voice: &mut Voice, current: u32, data: &[u8],
     let seam = head.packets.len() / xma::PACKET_BYTES;
     let mut joined = head.packets;
     joined.extend_from_slice(data);
-    let frame = match xma::read_frame_across(&joined, head.at, seam) {
-        Ok(frame) => frame,
+    let span = match xma::read_frame_across_into(&joined, head.at, seam, &mut voice.frame) {
+        Ok(span) => span,
         Err(why) => {
             seam::add(match why {
                 xma::Across::Skip => seam::SKIP,
@@ -1517,20 +1527,21 @@ fn decode_across(context: Context, voice: &mut Voice, current: u32, data: &[u8],
     };
     seam::add(seam::CARRIED);
     let channels = context.channels();
+    let frame = &voice.frame[..span.len];
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.decoded.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(frame, span.bits, &mut voice.decoded) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
-            tracing::debug!(at = head.at, bits = frame.bits, %e, "XMA frame across two inputs did not decode");
+            tracing::debug!(at = head.at, bits = span.bits, %e, "XMA frame across two inputs did not decode");
         }
     }
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.decoded.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.decoded[skip..]);
     // Where the next frame is, in this input.
-    let next = frame.next.map_or(0, |n| n - seam * xma::PACKET_BYTES * 8);
+    let next = span.next.map_or(0, |n| n - seam * xma::PACKET_BYTES * 8);
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
     }
@@ -1951,6 +1962,8 @@ mod tests {
         Voice {
             decoder: None,
             pcm: (1..=samples as i16).collect(),
+            frame: Vec::new(),
+            decoded: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -2934,6 +2947,8 @@ mod coprocessor_tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
+            decoded: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -3009,6 +3024,8 @@ mod coprocessor_tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
+            decoded: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
