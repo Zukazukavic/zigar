@@ -672,9 +672,16 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
 /// of `widths.len() * per` symbols per block), taking input from `fetch`
 /// (given the lane that takes the byte) in the order of the schedule: each
 /// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
+// shortcut: one lane step at a time. Measured since that note was written:
+// the full decode these lanes feed runs 147.5-151.8 ns per BC1 block and
+// 464.5-477.6 ns per BC7 block on the shipped tables (two Windows CI runs of
+// `bcpack_avx2_speedup`, synthetic streams) - 53 and 34 MB/s of decoded
+// output on one core, past the 15-20 MB/s claimed here for BC7 - and
+// `bcpack_stage_split` puts about 62% of that time in the lanes and the rest
+// in the block reconstruction. `decode` reaches this loop only where AVX2 is
+// absent. Nothing here is measured on a title's stream or on a real streaming
+// request, so no frame time follows from it. If streaming needs more, run the
+// schedule only to split the input per lane and decode the lanes apart.
 fn lanes(
     t: &Tables,
     widths: &[u8],
@@ -1668,6 +1675,30 @@ mod tests {
         valid_bc6: bool,
         rng: &mut Rng,
     ) -> (Vec<u8>, Vec<u8>) {
+        stream_models(t, widths, per, blocks, ctrl, valid_bc6, rng, false)
+    }
+
+    /// A texture's blocks repeat, and so do its models: 8 fragments in 10 use
+    /// the lane's widest group, 6 in 10 one of three shapes of it. The rest
+    /// spread as `stream_models` does without the bias.
+    fn hot_models(rng: &mut Rng, w: u8) -> (u8, u8) {
+        let shrink = if rng.below(10) < 8 { 0 } else { rng.below(u64::from(w.min(3)) + 1) as u8 };
+        let shape = if rng.below(10) < 6 { rng.below(3) as u8 } else { rng.below(16) as u8 };
+        (shrink, shape)
+    }
+
+    /// [`random_stream`] with the models gathered (`hot`) instead of spread
+    /// over the four groups and sixteen shapes a lane's width allows.
+    fn stream_models(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        ctrl: bool,
+        valid_bc6: bool,
+        rng: &mut Rng,
+        hot: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
         let stride = widths.len() * per;
         let mut records = vec![0u8; blocks * stride];
         let mut queues = Vec::new();
@@ -1677,8 +1708,11 @@ mod tests {
             while syms.len() < count {
                 let most = if rng.below(4) == 0 { 2000 } else { 120 };
                 let n = (per * (1 + rng.below(most) as usize)).min(count - syms.len());
-                let shrink = rng.below(u64::from(w.min(3)) + 1) as u8;
-                let shape = rng.below(16) as u8;
+                let (shrink, shape) = if hot {
+                    hot_models(rng, w)
+                } else {
+                    (rng.below(u64::from(w.min(3)) + 1) as u8, rng.below(16) as u8)
+                };
                 let model = (w - shrink) * 16 + shape;
                 let mut frag = Vec::with_capacity(n);
                 while frag.len() < n {
@@ -2199,5 +2233,253 @@ mod tests {
             }
         }
         println!("all layouts: {:.2}x", all_scalar / all_avx2);
+    }
+
+    /// The window table of one model at `bits` window bits, in the shape the
+    /// AVX2 lanes read it: the bucket of a window's first slot, the top bit
+    /// set when another bucket starts inside that window.
+    fn window_table(start: &[u32; BUCKETS + 1], bits: u32) -> Vec<u8> {
+        let last = (1u32 << bits) - 1;
+        let mut table = vec![0u8; (1usize << 16) >> bits];
+        for (window, entry) in table.iter_mut().enumerate() {
+            let first = (window as u32) << bits;
+            let idx = start[1..].iter().filter(|&&s| s <= first).count();
+            *entry = idx as u8 | if start[idx + 1] <= first + last { 0x80 } else { 0 };
+        }
+        table
+    }
+
+    /// The same for every model, as `Tables::models` holds it for the lanes.
+    fn window_tables(t: &Tables, bits: u32) -> Vec<Vec<u8>> {
+        (0..MODELS).map(|m| window_table(&t.start[m], bits)).collect()
+    }
+
+    /// How often a slot sends the lanes walking and how far they walk, over
+    /// every slot of every model rather than a sample of them: the share of
+    /// slots in a window that says "walk", the steps when they do, the most.
+    fn window_walk(t: &Tables, bits: u32) -> (f64, f64, usize) {
+        let tables = window_tables(t, bits);
+        let (mut walk, mut steps, mut max) = (0u64, 0u64, 0usize);
+        for m in 0..MODELS {
+            for slot in 0..1u32 << 16 {
+                let entry = tables[m][(slot >> bits) as usize];
+                if entry & 0x80 == 0 {
+                    continue;
+                }
+                walk += 1;
+                let (mut b, mut n) = (usize::from(entry & 0x7f), 0usize);
+                while t.start[m][b + 1] <= slot {
+                    b += 1;
+                    n += 1;
+                }
+                steps += n as u64;
+                max = max.max(n);
+            }
+        }
+        (walk as f64 / (MODELS as f64 * 65536.0), steps as f64 / walk.max(1) as f64, max)
+    }
+
+    /// What one bucket search costs, in the shapes the lanes could read it
+    /// in, over the slots a stream has: uniform in 0..65536 (an rANS state's
+    /// low half, and what `sample` draws) on models gathered as a texture's
+    /// are. The window is the one knob the search has: a wider one is a bigger
+    /// table and a shorter walk, until there is no table at all.
+    /// `cargo test --release -p larp-formats bcpack_bucket_window_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_bucket_window_probe() {
+        const N: usize = 1 << 20;
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut slots, mut models) = (Vec::with_capacity(N), Vec::with_capacity(N));
+        for _ in 0..N {
+            slots.push(rng.below(1 << 16) as u32);
+            models.push(if rng.below(10) < 8 { 96 + rng.below(3) as u8 } else { rng.below(MODELS as u64) as u8 });
+        }
+        let wide: Vec<(u32, Vec<Vec<u8>>)> = [8u32, 6, 4].into_iter().map(|b| (b, window_tables(&t, b))).collect();
+        let mut sum = 0u64;
+        let mut time = |label: String, f: &mut dyn FnMut() -> u64| {
+            // All samples kept: the median is what the table reports, the
+            // fastest and slowest show how much the run itself moves.
+            let mut samples = [0f64; 9];
+            let mut got = 0u64;
+            for sample in &mut samples {
+                let started = std::time::Instant::now();
+                got = f();
+                *sample = started.elapsed().as_secs_f64() * 1e9 / N as f64;
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("BCPACK probe {label}: median {:.2} ns/symbol, min {:.2}, max {:.2}", samples[4], samples[0], samples[8]);
+            sum += got;
+        };
+        // As the Rust scalar lanes do it: a 256-slot window and a walk that is
+        // entered whatever the window says.
+        time("256-slot window, 32 KB, walk always entered (rust)".into(), &mut || {
+            let (mut s, slots) = (0u64, std::hint::black_box(&slots));
+            for (i, &slot) in slots.iter().enumerate() {
+                let (slot, m) = (std::hint::black_box(slot), std::hint::black_box(usize::from(models[i])));
+                let mut b = usize::from(t.bucket[m][(slot >> 8) as usize]);
+                while t.start[m][b + 1] <= slot {
+                    b += 1;
+                }
+                s += b as u64;
+            }
+            s
+        });
+        for (bits, tables) in &wide {
+            let windows = 1usize << (16 - bits);
+            let kb = MODELS * windows / 1024;
+            // As the AVX2 lanes do it: the window says whether a walk is
+            // needed at all, and the walk is skipped when it does not.
+            time(format!("{windows}-slot window, {kb} KB, walk when flagged"), &mut || {
+                let (mut s, slots) = (0u64, std::hint::black_box(&slots));
+                for (i, &slot) in slots.iter().enumerate() {
+                    let (slot, m) = (std::hint::black_box(slot), std::hint::black_box(usize::from(models[i])));
+                    let entry = tables[m][(slot >> bits) as usize];
+                    let mut b = usize::from(entry & 0x7f);
+                    if entry & 0x80 != 0 {
+                        while t.start[m][b + 1] <= slot {
+                            b += 1;
+                        }
+                    }
+                    s += b as u64;
+                }
+                s
+            });
+            // The same table with the window's flag ignored: the walk is
+            // entered always, and ends without a step unless the window said
+            // otherwise. One unpredictable branch fewer, the loop always once.
+            time(format!("{windows}-slot window, {kb} KB, walk always entered"), &mut || {
+                let (mut s, slots) = (0u64, std::hint::black_box(&slots));
+                for (i, &slot) in slots.iter().enumerate() {
+                    let (slot, m) = (std::hint::black_box(slot), std::hint::black_box(usize::from(models[i])));
+                    let mut b = usize::from(tables[m][(slot >> bits) as usize] & 0x7f);
+                    while t.start[m][b + 1] <= slot {
+                        b += 1;
+                    }
+                    s += b as u64;
+                }
+                s
+            });
+        }
+        time("no window (count the starts at or below the slot)".into(), &mut || {
+            let (mut s, slots) = (0u64, std::hint::black_box(&slots));
+            for (i, &slot) in slots.iter().enumerate() {
+                let (slot, m) = (std::hint::black_box(slot), std::hint::black_box(usize::from(models[i])));
+                s += t.start[m][1..BUCKETS].iter().filter(|&&x| x <= slot).count() as u64;
+            }
+            s
+        });
+        for (bits, _) in &wide {
+            let (share, mean, max) = window_walk(&t, *bits);
+            println!(
+                "BCPACK probe {bits}-bit window: {} windows per model, {} KB over the table, {:.2}% of slots walk, {:.2} steps when they do, {} at most",
+                1usize << (16 - bits),
+                MODELS * (1usize << (16 - bits)) / 1024,
+                share * 100.0,
+                mean,
+                max
+            );
+        }
+        println!("BCPACK probe checksum {sum}");
+    }
+
+    /// The reconstruction `decode` runs once the lanes are done, on its own:
+    /// the same dispatch, the records already filled.
+    fn reconstruct(bc: u8, t: &Tables, records: &[u8], dst: &mut [u8], stride: usize) -> Result<(), Error> {
+        let block = if bc == 1 || bc == 4 { 8 } else { 16 };
+        let records = records.chunks_exact(stride);
+        let out = dst.chunks_exact_mut(block);
+        match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            6 => bc6(records, out, &t.bc6),
+            _ => bc7(records, out, t),
+        }
+    }
+
+    /// Where the time of a decode goes, stage by stage, on corpora whose
+    /// models are spread (the uniform tables) and gathered (a texture whose
+    /// blocks repeat), at 16384 blocks and at the size of a streamed surface:
+    /// 4096x4096 of BC7, 3840x2160 of BC1. The record scratch `decode`
+    /// allocates is `blocks * stride`, so the big sizes show what it costs at
+    /// the scale a mip has. Synthetic streams, no game data: ns/block, not
+    /// FPS and not a streaming rate.
+    /// `cargo test --release -p larp-formats --features zig-texture bcpack_stage_split -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_stage_split() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let shipped = Tables::builtin().unwrap();
+        let uniform = Tables::parse(&tables()).unwrap();
+        let layouts: [(u8, &[u8], usize); 2] = [
+            (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        ];
+        for (bc, widths, per) in layouts {
+            let stride = widths.len() * per;
+            let block = if bc == 1 || bc == 4 { 8 } else { 16 };
+            let full = if bc == 7 { 4096 * 4096 / 16 } else { 3840 * 2160 / 16 };
+            for (what, blocks, runs) in [("16K", 1 << 14, 20usize), ("full", full, 3)] {
+                for (name, t, hot) in [("uniform", &uniform, false), ("shipped", &shipped, false), ("hot", &shipped, true)] {
+                    // A Vec of records per block is the uniform corpus's own
+                    // shape; at a million blocks it costs more than the decode.
+                    if name == "uniform" && what == "full" {
+                        continue;
+                    }
+                    let src = if name == "uniform" {
+                        stream(t, widths, per, &random_records(widths, per, blocks, bc == 7))
+                    } else {
+                        stream_models(t, widths, per, blocks, bc == 7, false, &mut rng, hot).0
+                    };
+                    let (mut records, mut dst) = (vec![0u8; blocks * stride], vec![0u8; blocks * block]);
+                    let time = |runs: usize, f: &mut dyn FnMut()| -> f64 {
+                        let mut samples = vec![0f64; runs];
+                        for sample in &mut samples {
+                            let started = std::time::Instant::now();
+                            f();
+                            *sample = started.elapsed().as_secs_f64() * 1e9 / blocks as f64;
+                        }
+                        samples.sort_by(f64::total_cmp);
+                        samples[runs / 2]
+                    };
+                    let lanes = time(runs, &mut || {
+                        if avx2::on() {
+                            avx2::lanes(t, std::hint::black_box(widths), per, blocks, &src, &mut records).unwrap();
+                        } else {
+                            let mut next = src.iter().copied();
+                            lanes(t, widths, per, blocks, |_| next.next(), &mut records).unwrap();
+                        }
+                    });
+                    let rust_recon = time(runs, &mut || {
+                        reconstruct(bc, t, std::hint::black_box(&records), &mut dst, stride).unwrap()
+                    });
+                    #[cfg(feature = "zig-texture")]
+                    let zig_recon = time(runs, &mut || {
+                        let ok = match bc {
+                            1 | 3 | 4 | 5 => zig_plain(bc, &records, &mut dst, t),
+                            6 => zig_bc6(&records, &mut dst, t),
+                            _ => zig_bc7(&records, &mut dst, t),
+                        };
+                        assert!(ok, "the Zig reconstruction refused the records");
+                    });
+                    #[cfg(not(feature = "zig-texture"))]
+                    let zig_recon = f64::MAX;
+                    let (recon, who) = if zig_recon < rust_recon { (zig_recon, "zig") } else { (rust_recon, "rust") };
+                    let total = time(runs, &mut || decode(bc, std::hint::black_box(&src), &mut dst, t).unwrap());
+                    let mib = |n: usize| n as f64 / (1024.0 * 1024.0);
+                    println!(
+                        "BCPACK stage BC{bc} {name}/{what}: lanes {lanes:.1} ns/block ({:.2} ns/symbol), recon {recon:.1} ns/block ({:.2} ns/symbol, {who}, rust {rust_recon:.1}), decode {total:.1} ns/block; {stride} symbols/block, records {:.1} MiB, src {:.1} MiB, dst {:.1} MiB",
+                        lanes / stride as f64,
+                        recon / stride as f64,
+                        mib(records.len()),
+                        mib(src.len()),
+                        mib(dst.len()),
+                    );
+                }
+            }
+        }
     }
 }
