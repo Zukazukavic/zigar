@@ -14,8 +14,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: Install pinned Zig
         shell: pwsh
         run: |
@@ -81,52 +79,30 @@ jobs:
           }
           Test-Cargo @('test', '--locked', '-p', 'larp-core')
           Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--test', 'texture_copy_parity')
+          Test-Cargo @('test', '--locked', '-p', 'larp-formats', 'bcpack::')
           Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--features', 'zig-texture')
-          $env:LARP_BCPACK_SIMD = '1'
+          $env:LARP_BCPACK_SCALAR = '1'
           try {
             Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--features', 'zig-texture', 'bcpack::')
-            $env:LARP_BCPACK_FUSION = '1'
-            Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--features', 'zig-texture', 'bcpack::')
           } finally {
-            Remove-Item Env:LARP_BCPACK_SIMD -ErrorAction SilentlyContinue
-            Remove-Item Env:LARP_BCPACK_FUSION -ErrorAction SilentlyContinue
+            Remove-Item Env:LARP_BCPACK_SCALAR -ErrorAction SilentlyContinue
           }
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'adaptive_streaming_tests')
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_main_')
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_frontend_')
-      - name: BCPack synthetic benchmark, baseline and candidate
+      - name: BCPack synthetic full-decode benchmark
         shell: pwsh
         run: |
-          # Same binary and runner: the original AVX2 path is the default;
-          # the experimental eight-lane path is enabled in a second process.
-          function Run-BcBenchmark([string] $label) {
-            $ErrorActionPreference = 'Continue'
-            $output = (& cargo test --release --locked -p larp-formats --features zig-texture bcpack_avx2_speedup -- --ignored --nocapture 2>&1 | Out-String)
-            $status = $LASTEXITCODE
-            $ErrorActionPreference = 'Stop'
-            Write-Host $output
-            if ($status -ne 0) { throw "$label benchmark failed" }
-            if ($output -notmatch 'BC1 shipped:') { throw "$label benchmark skipped or produced no measurements" }
-            $measurements = @($output -split "`n" | Where-Object { $_ -match '^BC[134567] (shipped|uniform):.*(full decode|lanes scalar)' } | ForEach-Object { $_.Trim() })
-            if ($measurements.Count -ne 24) { throw "$label benchmark has incomplete measurements ($($measurements.Count))" }
-            # GitHub limits individual notices; attach all results to one notice.
-            $detail = ($measurements -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-            Write-Output "::notice::$label $detail"
-          }
-          Remove-Item Env:LARP_BCPACK_SIMD -ErrorAction SilentlyContinue
-          Write-Host '--- BASELINE ---'
-          Run-BcBenchmark 'BASELINE'
-          $env:LARP_BCPACK_SIMD = '1'
-          try {
-            Write-Host '--- EXPERIMENTAL SIMD ---'
-            Run-BcBenchmark 'SIMD'
-            $env:LARP_BCPACK_FUSION = '1'
-            Write-Host '--- EXPERIMENTAL SIMD + FUSION ---'
-            Run-BcBenchmark 'FUSION'
-          } finally {
-            Remove-Item Env:LARP_BCPACK_SIMD -ErrorAction SilentlyContinue
-            Remove-Item Env:LARP_BCPACK_FUSION -ErrorAction SilentlyContinue
-          }
+          $ErrorActionPreference = 'Continue'
+          $output = (& cargo test --release --locked -p larp-formats --features zig-texture bcpack_avx2_speedup -- --ignored --nocapture 2>&1 | Out-String)
+          $status = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          Write-Host $output
+          if ($status -ne 0) { throw 'BCPack benchmark failed' }
+          $lines = @($output -split "`n" | Where-Object { $_ -match '^BC[134567] (shipped|uniform): full decode' } | ForEach-Object { $_.Trim() })
+          if ($lines.Count -ne 12) { throw "BCPack benchmark skipped or incomplete: $($lines.Count) results" }
+          $detail = ($lines -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          Write-Output "::notice::Synthetic BCPack full decode%0A$detail"
           $global:LASTEXITCODE = 0
       - name: Build Rust CLI baseline
         shell: pwsh

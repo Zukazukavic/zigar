@@ -176,52 +176,6 @@ fn decode(bc: u8, records: []const u8, out: []u8, dictionary: []const Plain, ran
     }
 }
 
-// Streaming reconstruction keeps the same 256-block history as `decode`.
-// The scheduler owns the record buffer and invokes the sink synchronously.
-const StreamSink = *const fn (*anyopaque, [*]const u8, usize) callconv(.C) u8;
-const StreamScheduler = *const fn (*const anyopaque, *const [12]u8, usize, usize, [*]const u8, usize, bool, StreamSink, *anyopaque) callconv(.C) u8;
-const PlainStream = struct {
-    bc: u8,
-    config: Config,
-    dictionary: []const Plain,
-    ranks: Ranks,
-    output: []u8,
-    history: [history_size]Plain = [_]Plain{zero} ** history_size,
-    index: usize = 0,
-};
-fn plainStreamRecord(raw: *anyopaque, record: [*]const u8, len: usize) callconv(.C) u8 {
-    const state: *PlainStream = @ptrCast(@alignCast(raw));
-    const c = state.config;
-    if (len != c.stride or state.index >= state.output.len / c.block_bytes) return 0;
-    const s = record[0..len];
-    const refs = references(s, c.paired);
-    const ep_ref = pick(state.index, refs[0], &state.history, state.dictionary);
-    const ix_ref = pick(state.index, refs[1], &state.history, state.dictionary);
-    var v = residual(state.bc, s, state.ranks);
-    reconstruct(&v, ep_ref, ix_ref, c);
-    state.history[state.index % history_size] = v;
-    pack(state.bc, v, state.output[state.index * c.block_bytes ..][0..c.block_bytes]);
-    state.index += 1;
-    return 1;
-}
-
-// On stream failure the temporary output may be partially written: callers
-// must only publish it after success. Tables and buffers must not overlap.
-export fn larp_zig_bcpack_plain_stream(bc: u8, models: *const anyopaque, widths: *const [12]u8, per: usize, src: [*]const u8, src_len: usize, out: [*]u8, out_len: usize, dictionary: [*]const Plain, dictionary_len: usize, rank1: *const [256]u8, rank3a: *const [64]u8, rank3c: *const [256]u8, rank4: *const [64]u8, rank5: *const [64]u8, simd: bool, scheduler: StreamScheduler) callconv(.C) u8 {
-    const c = config(bc) orelse return 0;
-    if (dictionary_len != dictionary_size or out_len % c.block_bytes != 0 or (per != 1 and per != 2) or per * 12 != c.stride) return 0;
-    var state = PlainStream{
-        .bc = bc,
-        .config = c,
-        .dictionary = dictionary[0..dictionary_len],
-        .ranks = .{ .rank1 = rank1, .rank3a = rank3a, .rank3c = rank3c, .rank4 = rank4, .rank5 = rank5 },
-        .output = out[0..out_len],
-    };
-    const blocks = out_len / c.block_bytes;
-    if (scheduler(models, widths, per, blocks, src, src_len, simd, plainStreamRecord, &state) == 0) return 0;
-    return @intFromBool(state.index == blocks);
-}
-
 /// C ABI: all pointers must reference their stated lengths, and output must
 /// not overlap the inputs. On invalid lengths no bytes are written.
 export fn larp_zig_bcpack_plain(bc: u8, records: [*]const u8, records_len: usize, out: [*]u8, out_len: usize, dictionary: [*]const Plain, dictionary_len: usize, rank1: *const [256]u8, rank3a: *const [64]u8, rank3c: *const [256]u8, rank4: *const [64]u8, rank5: *const [64]u8) callconv(.C) u8 {
