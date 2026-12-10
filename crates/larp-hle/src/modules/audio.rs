@@ -2947,6 +2947,8 @@ mod coprocessor_tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
+            decoded: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -3022,6 +3024,8 @@ mod coprocessor_tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
+            decoded: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
