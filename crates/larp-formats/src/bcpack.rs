@@ -409,7 +409,10 @@ pub fn lanes_in_use() -> &'static str {
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
-/// lanes need are ignored, a stream that runs out is an error.
+/// lanes need are ignored, a stream that runs out is an error. On error the
+/// contents of `dst` are unspecified and must not be used; a partial write is
+/// possible, in particular when BC6/BC7 reconstruction encounters an invalid
+/// mode or control.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
@@ -1662,6 +1665,7 @@ mod tests {
         per: usize,
         blocks: usize,
         ctrl: bool,
+        valid_bc6: bool,
         rng: &mut Rng,
     ) -> (Vec<u8>, Vec<u8>) {
         let stride = widths.len() * per;
@@ -1682,6 +1686,9 @@ mod tests {
                         sample(t, model, rng),
                         if per == 2 { sample(t, model, rng) } else { 0 },
                     ];
+                    if valid_bc6 && j == 15 && pair[0] >= 14 {
+                        continue;
+                    }
                     if ctrl
                         && j == 15
                         && t.ctrl7[usize::from(pair[1] & 15) << 5 | usize::from(pair[0] & 31)] == 0
@@ -1742,8 +1749,12 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 if bc == 6 || bc == 7 { continue; }
                 for blocks in [1, 2, 17, 255, 256, 257, 1000] {
-                    let records = random_records(widths, per, blocks, false).concat();
+                    let mut records = random_records(widths, per, blocks, false).concat();
                     let stride = widths.len() * per;
+                    // A distance of 255 in the first block must use the
+                    // dictionary rather than an uninitialised history slot.
+                    if per == 1 { records[0] = 0; records[1] = 255; }
+                    else { records[0] = 0; records[1] = 0; records[2] = 15; records[3] = 15; }
                     let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
                     let mut expected = vec![0u8; blocks * bytes];
                     let mut actual = vec![0xa5u8; blocks * bytes];
@@ -1774,7 +1785,7 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 if !matches!(bc, 1 | 3 | 4 | 5) { continue; }
                 for blocks in [1, 17, 257, 1000] {
-                    let (src, records) = random_stream(&t, widths, per, blocks, false, &mut rng);
+                    let (src, records) = random_stream(&t, widths, per, blocks, false, false, &mut rng);
                     let bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
                     let mut expected = vec![0; blocks * bytes];
                     let input = records.chunks_exact(widths.len() * per);
@@ -1949,7 +1960,7 @@ mod tests {
         for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
             for (bc, widths, per) in LAYOUTS {
                 for blocks in [1, 2, 17, 255, 256, 257, 1000] {
-                    let (src, records) = random_stream(&t, widths, per, blocks, bc == 7, &mut rng);
+                    let (src, records) = random_stream(&t, widths, per, blocks, bc == 7, false, &mut rng);
                     let mut inputs = vec![src.clone(), src[..src.len() / 2].to_vec(), vec![0; src.len()]];
                     for _ in 0..3 {
                         let mut changed = src.clone();
@@ -1990,7 +2001,7 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 for blocks in [1, 2, 3, 17, 255, 256, 257, 1000, 3000] {
                     let (src, records) =
-                        random_stream(&t, widths, per, blocks, shipped && bc == 7, &mut rng);
+                        random_stream(&t, widths, per, blocks, shipped && bc == 7, false, &mut rng);
                     let mut inputs = vec![
                         src.clone(),
                         stream(&t, widths, per, &random_records(widths, per, blocks, false)),
@@ -2029,6 +2040,79 @@ mod tests {
         assert!(errors > 0 && errors < runs, "{errors} errors in {runs}");
     }
 
+    /// The destination is untouched when rANS cannot supply even one record.
+    /// BC6/BC7 reconstruction errors are a separate, non-transactional case.
+    #[test]
+    fn truncated_entropy_leaves_destination_untouched_for_all_formats() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0xfe94_5801_62dc_7239);
+        for (bc, widths, per) in LAYOUTS {
+            let block_bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+            let (src, _) = random_stream(&t, widths, per, 257, bc == 7, bc == 6, &mut rng);
+            for cut in [0, 1, src.len() / 2] {
+                let mut dst = vec![0xa5; block_bytes * 257];
+                assert!(decode(bc, &src[..cut], &mut dst, &t).is_err(), "BC{bc}, cut {cut}");
+                assert!(dst.iter().all(|&b| b == 0xa5), "BC{bc}, cut {cut}");
+            }
+            let mut short = vec![0xa5; block_bytes - 1];
+            assert!(decode(bc, &src, &mut short, &t).is_err(), "BC{bc}: short output");
+            assert!(short.iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    /// A bad mode/control after a valid first block must return an error and
+    /// must not write outside the supplied destination. Its contents on
+    /// error are unspecified: both partial writes and no writes are allowed.
+    #[test]
+    fn bc6_bc7_reconstruction_errors_are_reported_without_out_of_bounds_writes() {
+        let t = Tables::parse(&tables()).unwrap();
+        for (bc, widths, per) in LAYOUTS {
+            if bc != 6 && bc != 7 { continue; }
+            let mut records = random_records(widths, per, 2, bc == 7);
+            records[0][30] = 0;
+            records[0][31] = 0;
+            records[1][30] = if bc == 6 { 14 } else { 1 };
+            records[1][31] = 0;
+            let src = stream(&t, widths, per, &records);
+            let mut guarded = [0xa5; 64];
+            let err = decode(bc, &src, &mut guarded[16..48], &t).unwrap_err();
+            assert_eq!(err.0, if bc == 6 { "BC6H mode out of range" } else { "unused BC7 control code" });
+            assert!(guarded[..16].iter().all(|&b| b == 0xa5), "BC{bc}: leading guard");
+            assert!(guarded[48..].iter().all(|&b| b == 0xa5), "BC{bc}: trailing guard");
+        }
+    }
+
+    /// Exercise independent decoders concurrently and with unaligned input
+    /// and output, spanning the history ring's 255/256/257 boundaries.
+    #[test]
+    fn unaligned_concurrent_decoders_at_history_boundaries() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x41e2_8812_6149_ff0d);
+        for (bc, widths, per) in LAYOUTS {
+            for blocks in [1, 255, 256, 257] {
+                let (src, _) = random_stream(&t, widths, per, blocks, bc == 7, bc == 6, &mut rng);
+                let block_bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+                let mut expected = vec![0; blocks * block_bytes];
+                decode(bc, &src, &mut expected, &t).unwrap();
+                std::thread::scope(|scope| {
+                    for offset in 0..8 {
+                        let (src, expected, t) = (&src, &expected, &t);
+                        scope.spawn(move || {
+                            let mut input = vec![0; offset + src.len() + 1];
+                            input[offset..offset + src.len()].copy_from_slice(src);
+                            let mut out = vec![0xa5; offset + expected.len() + 8];
+                            decode(bc, &input[offset..offset + src.len()],
+                                &mut out[offset..offset + expected.len()], t).unwrap();
+                            assert_eq!(&out[offset..offset + expected.len()], expected);
+                            assert!(out[..offset].iter().all(|&b| b == 0xa5));
+                            assert!(out[offset + expected.len()..].iter().all(|&b| b == 0xa5));
+                        });
+                    }
+                });
+            }
+        }
+    }
+
     /// Scalar against AVX2 lanes on synthetic streams (no game data):
     /// `cargo test --release -p larp-formats bcpack_avx2_speedup -- --ignored --nocapture`.
     #[test]
@@ -2046,9 +2130,13 @@ mod tests {
             for (bc, widths, per) in LAYOUTS {
                 let blocks = 1 << 14;
                 let src = if name == "uniform" {
-                    stream(t, widths, per, &random_records(widths, per, blocks, false))
+                    {
+                        let mut records = random_records(widths, per, blocks, bc == 7);
+                        if bc == 6 { for r in &mut records { r[30] %= 14; } }
+                        stream(t, widths, per, &records)
+                    }
                 } else {
-                    random_stream(t, widths, per, blocks, bc == 7, &mut rng).0
+                    random_stream(t, widths, per, blocks, bc == 7, bc == 6, &mut rng).0
                 };
                 let mut out = vec![0u8; blocks * widths.len() * per];
                 let runs = 40;
@@ -2076,6 +2164,29 @@ mod tests {
                     println!("BC{bc} {name}: Zig scalar {:.1} ns/block, Zig AVX2 {:.1} ns/block",
                         zig * 1e9 / blocks as f64, fast * 1e9 / blocks as f64);
                 }
+                // Separate end-to-end timing: includes record allocation and BC
+                // reconstruction. This is synthetic input, not a game/FPS test.
+                let block_bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+                let mut bc_out = vec![0u8; blocks * block_bytes];
+                // Warm up first; retain all samples instead of cherry-picking
+                // the fastest one. Nearest-rank p95 and min/max expose noise.
+                for _ in 0..5 {
+                    decode(bc, std::hint::black_box(&src), std::hint::black_box(&mut bc_out), t).unwrap();
+                }
+                let mut samples = Vec::with_capacity(runs);
+                for _ in 0..runs {
+                    let started = std::time::Instant::now();
+                    decode(bc, std::hint::black_box(&src), std::hint::black_box(&mut bc_out), t).unwrap();
+                    samples.push(started.elapsed().as_secs_f64());
+                }
+                samples.sort_by(f64::total_cmp);
+                let median = (samples[runs / 2 - 1] + samples[runs / 2]) / 2.0;
+                let p95 = samples[(runs * 95).div_ceil(100) - 1];
+                let ns = |t: f64| t * 1e9 / blocks as f64;
+                println!("BC{bc} {name}: full decode n={runs} median {:.1} p95 {:.1} min {:.1} max {:.1} ns/block; median {:.3} GB/s BC output, {:.3} GB/s compressed input (decimal)",
+                    ns(median), ns(p95), ns(samples[0]), ns(samples[runs - 1]),
+                    bc_out.len() as f64 / median / 1e9,
+                    src.len() as f64 / median / 1e9);
                 all_scalar += scalar;
                 all_avx2 += fast;
                 println!(

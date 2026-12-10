@@ -79,15 +79,31 @@ jobs:
           }
           Test-Cargo @('test', '--locked', '-p', 'larp-core')
           Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--test', 'texture_copy_parity')
+          Test-Cargo @('test', '--locked', '-p', 'larp-formats', 'bcpack::')
           Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--features', 'zig-texture')
+          $env:LARP_BCPACK_SCALAR = '1'
+          try {
+            Test-Cargo @('test', '--locked', '-p', 'larp-formats', '--features', 'zig-texture', 'bcpack::')
+          } finally {
+            Remove-Item Env:LARP_BCPACK_SCALAR -ErrorAction SilentlyContinue
+          }
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'adaptive_streaming_tests')
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_main_')
           Test-Cargo @('test', '--locked', '-p', 'larp', '--features', 'zig-texture', 'zig_frontend_')
-      - name: BCPack decoder microbenchmark
+      - name: BCPack synthetic full-decode benchmark
         shell: pwsh
         run: |
-          cargo test --release --locked -p larp-formats --features zig-texture bcpack_avx2_speedup -- --ignored --nocapture
-          if ($LASTEXITCODE -ne 0) { throw 'BCPack benchmark failed' }
+          $ErrorActionPreference = 'Continue'
+          $output = (& cargo test --release --locked -p larp-formats --features zig-texture bcpack_avx2_speedup -- --ignored --nocapture 2>&1 | Out-String)
+          $status = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          Write-Host $output
+          if ($status -ne 0) { throw 'BCPack benchmark failed' }
+          $lines = @($output -split "`n" | Where-Object { $_ -match '^BC[134567] (shipped|uniform): full decode' } | ForEach-Object { $_.Trim() })
+          if ($lines.Count -ne 12) { throw "BCPack benchmark skipped or incomplete: $($lines.Count) results" }
+          $detail = ($lines -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          Write-Output "::notice::Synthetic BCPack full decode%0A$detail"
+          $global:LASTEXITCODE = 0
       - name: Build Rust CLI baseline
         shell: pwsh
         run: |
