@@ -409,7 +409,10 @@ pub fn lanes_in_use() -> &'static str {
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
-/// lanes need are ignored, a stream that runs out is an error.
+/// lanes need are ignored, a stream that runs out is an error. On error the
+/// contents of `dst` are unspecified and must not be used; a partial write is
+/// possible, in particular when BC6/BC7 reconstruction encounters an invalid
+/// mode or control.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
@@ -2057,11 +2060,11 @@ mod tests {
         }
     }
 
-    /// A bad mode/control after a valid first block can leave that first
-    /// block written. This documents the existing BC6/BC7 API contract;
-    /// it is not a promise that a partially written result may be used.
+    /// A bad mode/control after a valid first block must return an error and
+    /// must not write outside the supplied destination. Its contents on
+    /// error are unspecified: both partial writes and no writes are allowed.
     #[test]
-    fn bc6_bc7_reconstruction_errors_can_write_a_prefix() {
+    fn bc6_bc7_reconstruction_errors_are_reported_without_out_of_bounds_writes() {
         let t = Tables::parse(&tables()).unwrap();
         for (bc, widths, per) in LAYOUTS {
             if bc != 6 && bc != 7 { continue; }
@@ -2071,11 +2074,11 @@ mod tests {
             records[1][30] = if bc == 6 { 14 } else { 1 };
             records[1][31] = 0;
             let src = stream(&t, widths, per, &records);
-            let mut dst = vec![0xa5; 32];
-            let err = decode(bc, &src, &mut dst, &t).unwrap_err();
+            let mut guarded = [0xa5; 64];
+            let err = decode(bc, &src, &mut guarded[16..48], &t).unwrap_err();
             assert_eq!(err.0, if bc == 6 { "BC6H mode out of range" } else { "unused BC7 control code" });
-            assert!(dst[..16].iter().any(|&b| b != 0xa5), "BC{bc}: prefix");
-            assert!(dst[16..].iter().all(|&b| b == 0xa5), "BC{bc}: suffix");
+            assert!(guarded[..16].iter().all(|&b| b == 0xa5), "BC{bc}: leading guard");
+            assert!(guarded[48..].iter().all(|&b| b == 0xa5), "BC{bc}: trailing guard");
         }
     }
 
