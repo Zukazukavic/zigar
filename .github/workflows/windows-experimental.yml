@@ -108,6 +108,26 @@ jobs:
           $detail = ($lines -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
           Write-Output "::notice::Synthetic BCPack full decode%0A$detail"
           $global:LASTEXITCODE = 0
+      - name: BCPack stage and bucket window benchmark
+        shell: pwsh
+        run: |
+          function Benchmark-Cargo([string] $name, [string] $filter, [string] $pattern, [int] $want) {
+            $ErrorActionPreference = 'Continue'
+            $output = (& cargo test --release --locked -p larp-formats --features zig-texture $filter -- --ignored --nocapture 2>&1 | Out-String)
+            $status = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            Write-Host $output
+            if ($status -ne 0) { throw "BCPack $name benchmark failed" }
+            $lines = @($output -split "`n" | Where-Object { $_ -match $pattern } | ForEach-Object { $_.Trim() })
+            if ($lines.Count -ne $want) { throw "BCPack $name benchmark skipped or incomplete: $($lines.Count) of $want results" }
+            return $lines
+          }
+          $stages = Benchmark-Cargo 'stage' 'bcpack_stage_split' '^BCPACK stage ' 10
+          $probe = Benchmark-Cargo 'bucket window' 'bcpack_bucket_window_probe' '^BCPACK probe ' 12
+          if (-not ($stages -join "`n" | Select-String -Pattern 'lanes [0-9.]+ ns/block')) { throw 'BCPack stage benchmark has no lanes timing' }
+          $detail = (($stages + $probe) -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          Write-Output "::notice::Synthetic BCPack stages and bucket window, one thread, not a game corpus%0A$detail"
+          $global:LASTEXITCODE = 0
       - name: XMA2 frame buffer benchmark
         shell: pwsh
         run: |
